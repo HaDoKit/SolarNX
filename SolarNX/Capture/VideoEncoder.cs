@@ -177,9 +177,16 @@ public sealed class VideoEncoder : IDisposable
             // AppOrchestrator notices the new size and restarts with a new fit. capture_cursor=0: the
             // first user's mouse pointer has no business in the Switch player's picture.
             var fit = WindowGeometry.Fit(clientW, clientH, streamWidth, streamHeight);
-            filterChain =
-                $"gfxcapture=hwnd={(ulong)captureWindow.ToInt64()}:capture_border=0:capture_cursor=0:resize_mode=scale_aspect:max_framerate={_config.Fps}:width={fit.Width}:height={fit.Height}," +
-                $"hwdownload,format=bgra,pad={streamWidth}:{streamHeight}:{fit.OffsetX}:{fit.OffsetY}:black,fps={_config.Fps},format={pixelFormat}";
+            var source = $"gfxcapture=hwnd={(ulong)captureWindow.ToInt64()}:capture_border=0:capture_cursor=0:resize_mode=scale_aspect:max_framerate={_config.Fps}:width={fit.Width}:height={fit.Height}";
+            // A window of the stream's own aspect (a 16:9 game full screen) needs no bars: with NVENC
+            // the frames then stay on the GPU, as in the monitor branch below. Window capture also
+            // gets the game's own presents - seen live, Valor Mortis' video cutscenes froze on the
+            // Switch with monitor capture while playing smoothly on the PC (the desktop compositor
+            // doesn't recompose while video goes through a hardware overlay plane).
+            var noBars = fit.OffsetX == 0 && fit.OffsetY == 0 && fit.Width == streamWidth && fit.Height == streamHeight;
+            filterChain = encoder == EncoderKind.Nvenc && noBars
+                ? $"{source},fps={_config.Fps},setparams=range=tv:colorspace=bt709"
+                : $"{source},hwdownload,format=bgra,pad={streamWidth}:{streamHeight}:{fit.OffsetX}:{fit.OffsetY}:black,fps={_config.Fps},format={pixelFormat}";
             CaptureSize = (clientW, clientH);
         }
         else
