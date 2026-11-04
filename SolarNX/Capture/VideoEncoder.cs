@@ -186,7 +186,16 @@ public sealed class VideoEncoder : IDisposable
         {
             if (captureWindow != IntPtr.Zero) Logger.Log("ffmpeg-video", $"window {captureWindow} has no client area - capturing the monitor instead");
             CaptureWindow = IntPtr.Zero;
-            filterChain = $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},hwdownload,format=bgra,fps={_config.Fps},format={pixelFormat}";
+            // NVENC takes the captured D3D11 frames as they are and converts BGRA to YUV itself, on
+            // the GPU - no hwdownload (a GPU->CPU copy the CPU has to wait for), no CPU colour
+            // conversion, no upload back. Seen live: with Valor Mortis holding the GPU at 100% the
+            // round trip left 20-36 of 60 fps even at high GPU priority, and ffmpeg queued the rest.
+            // setparams: the frames come tagged full-range RGB ("pc, gbr"), which NVENC would write
+            // into the stream as is; what it encodes is limited-range BT.709 (levels checked against
+            // the CPU path: identical). Other encoders keep the CPU path (untested with GPU frames).
+            filterChain = encoder == EncoderKind.Nvenc
+                ? $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},fps={_config.Fps},setparams=range=tv:colorspace=bt709"
+                : $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},hwdownload,format=bgra,fps={_config.Fps},format={pixelFormat}";
         }
 
         var args = string.Join(' ', new[]
