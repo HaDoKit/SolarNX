@@ -52,6 +52,9 @@ public sealed class SessionController : ISessionController
 
     public PeerVersion? SessionPeer => _sessionPeer;
 
+    // Wi-Fi keeps the 0.2.4 behaviour: every session end closes the game.
+    public bool LastStopWasDropout => false;
+
     public SessionController(Config config, SwitchCompatibility compatibility)
     {
         _config = config;

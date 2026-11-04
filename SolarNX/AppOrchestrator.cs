@@ -64,6 +64,26 @@ public sealed class AppOrchestrator : IDisposable
     private IntPtr _libraryWindow; // the game's main window as last focused/captured
     private int _libraryDeadTicks;
 
+    // Internet mode: a library game whose session ended because the link dropped (see
+    // ISessionController.LastStopWasDropout) keeps running this long. Seen live over mobile data: a
+    // 3s gap in input ended the session, the game (Valor Mortis, still loading) was closed, and the
+    // Switch was back 0.05-0.3s later - asking for the same game, which then started from scratch.
+    // If the same game is picked again in time, the new session continues it.
+    private static readonly TimeSpan DropoutGameGrace = TimeSpan.FromSeconds(90);
+    private TrackedProcess? _keptGame;
+    private GameEntry? _keptEntry;
+    private System.Threading.Timer? _keptGameTimer;
+
+    // Adaptive restarts (NVENC preset step, bitrate change) are merged: requests arriving close
+    // together make one restart, and none comes sooner than AdaptiveRestartGap after the previous
+    // restart of any kind. 0.2.5 restarted the encoder for each of them separately - four restarts
+    // within five seconds while a game was starting (see AdaptivePresetController's comment).
+    private static readonly TimeSpan AdaptiveRestartMerge = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan AdaptiveRestartGap = TimeSpan.FromSeconds(15);
+    private readonly object _adaptiveRestartLock = new();
+    private string? _pendingAdaptiveRestart;
+    private DateTime _lastVideoRestartUtc = DateTime.MinValue;
+
     // Rapid client reconnects fire SessionStarted (and SessionStopped) repeatedly - confirmed
     // live: a client that connects/disconnects several times in under a second caused 5 Steam
     // relaunches back to back (fixed by gating the Steam-launch part), and separately caused the
@@ -95,20 +115,52 @@ public sealed class AppOrchestrator : IDisposable
     // NVENC preset/tuning for the next encoder start: the adaptive ladder's step, or the manual setting.
     private (string Preset, string Tune)? NvencForStart() => _config.NvencAdaptive ? _adaptivePreset.Current : null;
 
-    // A step of the adaptive preset: the same restart as the watchdog's - the running (possibly
-    // adaptive) bitrate carries over.
-    private void RestartForNvencStep(string reason)
+    // A step of the adaptive preset: a merged adaptive restart - the running (possibly adaptive)
+    // bitrate carries over.
+    private void RestartForNvencStep(string reason) => RequestAdaptiveRestart(reason);
+
+    /// <summary>Asks for an encoder restart that picks up the adaptive preset/bitrate - merged with
+    /// other such requests and spaced out from the previous restart (see AdaptiveRestartGap). Any
+    /// restart in between (window capture, watchdog) already applies the new settings and cancels
+    /// the request.</summary>
+    private void RequestAdaptiveRestart(string reason)
     {
+        lock (_adaptiveRestartLock)
+        {
+            var first = _pendingAdaptiveRestart is null;
+            _pendingAdaptiveRestart = first ? reason : $"{_pendingAdaptiveRestart}; {reason}";
+            if (!first) return;
+        }
         _ = Task.Run(async () =>
         {
-            await _pipelineGate.WaitAsync();
             try
             {
-                if (_pipelineActive) RestartVideoEncoder(reason);
+                await Task.Delay(AdaptiveRestartMerge);
+                while (true)
+                {
+                    var wait = _lastVideoRestartUtc + AdaptiveRestartGap - DateTime.UtcNow;
+                    if (wait <= TimeSpan.Zero) break;
+                    await Task.Delay(wait);
+                }
+                await _pipelineGate.WaitAsync();
+                try
+                {
+                    string? reasons;
+                    lock (_adaptiveRestartLock)
+                    {
+                        reasons = _pendingAdaptiveRestart;
+                        _pendingAdaptiveRestart = null;
+                    }
+                    if (reasons is not null && _pipelineActive) RestartVideoEncoder(reasons);
+                }
+                finally
+                {
+                    _pipelineGate.Release();
+                }
             }
-            finally
+            catch (Exception ex)
             {
-                _pipelineGate.Release();
+                Logger.Log("AppOrchestrator", $"adaptive restart failed: {ex}");
             }
         });
     }
@@ -118,6 +170,7 @@ public sealed class AppOrchestrator : IDisposable
         _adaptivePreset.EncoderStarted();
         encoder.OutputFps += fps =>
         {
+            if (ReferenceEquals(encoder, _videoEncoder)) _adaptiveBitrate.OnEncoderFps(fps, _config.Fps);
             if (_config.NvencAdaptive && encoder.ActiveEncoder == EncoderKind.Nvenc && ReferenceEquals(encoder, _videoEncoder))
                 _adaptivePreset.OnWindow(fps, _config.Fps);
         };
@@ -579,7 +632,10 @@ public sealed class AppOrchestrator : IDisposable
             // queue.
             // Library entries pick their own controller type (GameEntry.Controller) below.
             if (target != AppTarget.Library)
+            {
+                CloseKeptGame("another target was picked");
                 _gamepads.Mode = target == AppTarget.BigPicture ? ControllerMode.Xbox360 : ControllerMode.DualShock4;
+            }
 
             if (target == AppTarget.Library)
             {
@@ -594,8 +650,16 @@ public sealed class AppOrchestrator : IDisposable
                 }
 
                 _gamepads.Mode = entry.Controller;
-                Logger.Log("AppOrchestrator", $"OnSessionStarted: launching library game '{entry.Name}' ({entry.Type})");
-                var game = await GameLauncher.LaunchAsync(entry, _launcher, CancellationToken.None);
+                var game = TakeKeptGame(entry);
+                if (game is not null)
+                {
+                    Logger.Log("AppOrchestrator", $"OnSessionStarted: '{entry.Name}' is still running from the dropped session - continuing it");
+                }
+                else
+                {
+                    Logger.Log("AppOrchestrator", $"OnSessionStarted: launching library game '{entry.Name}' ({entry.Type})");
+                    game = await GameLauncher.LaunchAsync(entry, _launcher, CancellationToken.None);
+                }
                 if (game is null)
                 {
                     Logger.Log("AppOrchestrator", $"OnSessionStarted: '{entry.Name}' could not be started - disconnecting");
@@ -693,9 +757,26 @@ public sealed class AppOrchestrator : IDisposable
                 Logger.Log("AppOrchestrator", $"failed to raise process priority: {ex}");
             }
 
+            // A continued game already has its window: capture it right away instead of restarting
+            // the encoder for it a second later.
+            var startWindow = IntPtr.Zero;
+            if (target == AppTarget.Library && _libraryGame is { } running && _libraryEntry?.CaptureGameWindow == true)
+            {
+                startWindow = GameLauncher.FindMainWindow(running);
+                if (startWindow != IntPtr.Zero && !GameLauncher.IsMinimized(startWindow))
+                {
+                    _libraryWindow = startWindow;
+                    _touch.TargetWindow = startWindow;
+                }
+                else startWindow = IntPtr.Zero;
+            }
+
+            _adaptivePreset.SessionStarted();
+            lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
             _videoEncoder = new VideoEncoder(_config);
             WatchEncoder(_videoEncoder);
-            _videoEncoder.Start(streamSize: CurrentStreamSize(), nvencOverride: NvencForStart());
+            _videoEncoder.Start(captureWindow: startWindow, streamSize: CurrentStreamSize(), nvencOverride: NvencForStart());
+            _lastVideoRestartUtc = DateTime.UtcNow;
             _adaptiveBitrate.Start(_config.BitrateKbps);
             SendDebugInfo();
 
@@ -767,12 +848,18 @@ public sealed class AppOrchestrator : IDisposable
         try
         {
             Logger.Log("AppOrchestrator", $"restarting video encoder ({reason})");
-            var carryOverBitrate = bitrateKbpsOverride ?? _videoEncoder?.ActiveBitrateKbps;
+            // Any restart takes the adaptive preset/bitrate as they are now - a pending adaptive
+            // restart has nothing left to do.
+            lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
+            var adaptiveKbps = _config.AdaptiveBitrate ? _adaptiveBitrate.CurrentKbps : 0;
+            var carryOverBitrate = bitrateKbpsOverride ?? (adaptiveKbps > 0 ? adaptiveKbps : _videoEncoder?.ActiveBitrateKbps);
             var carryOverWindow = captureWindowOverride ?? _videoEncoder?.CaptureWindow ?? IntPtr.Zero;
             _videoEncoder?.Stop();
             _videoEncoder = new VideoEncoder(_config);
             WatchEncoder(_videoEncoder);
             _videoEncoder.Start(bitrateKbpsOverride: carryOverBitrate, captureWindow: carryOverWindow, streamSize: CurrentStreamSize(), nvencOverride: NvencForStart());
+            _lastVideoRestartUtc = DateTime.UtcNow;
+            _adaptiveBitrate.EncoderRestarted();
             SendDebugInfo();
         }
         catch (Exception ex)
@@ -792,7 +879,7 @@ public sealed class AppOrchestrator : IDisposable
             try
             {
                 if (!_pipelineActive) return;
-                RestartVideoEncoder($"adaptive bitrate -> {bitrateKbps} kbps", bitrateKbps);
+                RequestAdaptiveRestart($"adaptive bitrate -> {bitrateKbps} kbps");
             }
             finally
             {
@@ -1160,6 +1247,7 @@ public sealed class AppOrchestrator : IDisposable
             _libraryWatcher = null;
 
             _adaptiveBitrate.Stop();
+            lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
             _videoEncoder?.Stop();
             _audioEncoder?.Stop();
             _gamepads.DisconnectAll();
@@ -1189,8 +1277,15 @@ public sealed class AppOrchestrator : IDisposable
                 // Same "the player left, close what they were playing" treatment as Big Picture games.
                 // Steam games are closed through Steam's own process family as well, in case the
                 // game relaunched itself outside the tracked tree.
-                if (_libraryEntry?.Type == GameEntryType.Steam) _launcher.CloseActiveGame();
-                _libraryGame?.CloseFamily(TimeSpan.FromSeconds(3));
+                if (_session.LastStopWasDropout && _libraryGame is { } kept && kept.IsAlive() && _libraryEntry is { } keptEntry)
+                {
+                    KeepGame(kept, keptEntry);
+                }
+                else
+                {
+                    if (_libraryEntry?.Type == GameEntryType.Steam) _launcher.CloseActiveGame();
+                    _libraryGame?.CloseFamily(TimeSpan.FromSeconds(3));
+                }
                 _libraryGame = null;
                 _libraryEntry = null;
                 _libraryWindow = IntPtr.Zero;
@@ -1214,6 +1309,57 @@ public sealed class AppOrchestrator : IDisposable
         {
             _pipelineGate.Release();
         }
+    }
+
+    // Caller holds _pipelineGate.
+    private void KeepGame(TrackedProcess game, GameEntry entry)
+    {
+        CloseKeptGame("replaced");
+        _keptGame = game;
+        _keptEntry = entry;
+        Logger.Log("AppOrchestrator", $"the link dropped - keeping '{entry.Name}' running for {DropoutGameGrace.TotalSeconds:0}s in case the Switch comes back");
+        _keptGameTimer = new System.Threading.Timer(_ =>
+        {
+            _pipelineGate.Wait();
+            try
+            {
+                if (ReferenceEquals(_keptGame, game)) CloseKeptGame("the Switch did not come back");
+            }
+            finally
+            {
+                _pipelineGate.Release();
+            }
+        }, null, DropoutGameGrace, Timeout.InfiniteTimeSpan);
+    }
+
+    // Caller holds _pipelineGate. The kept game if it's the one picked and still running; any other
+    // kept game is closed.
+    private TrackedProcess? TakeKeptGame(GameEntry entry)
+    {
+        if (_keptGame is not { } game) return null;
+        if (_keptEntry?.Id != entry.Id || !game.IsAlive())
+        {
+            CloseKeptGame("a different game was picked");
+            return null;
+        }
+        _keptGameTimer?.Dispose();
+        _keptGameTimer = null;
+        _keptGame = null;
+        _keptEntry = null;
+        return game;
+    }
+
+    // Caller holds _pipelineGate (or the app is shutting down).
+    private void CloseKeptGame(string reason)
+    {
+        _keptGameTimer?.Dispose();
+        _keptGameTimer = null;
+        if (_keptGame is not { } game) return;
+        Logger.Log("AppOrchestrator", $"closing '{_keptEntry?.Name}' kept after the dropped session ({reason})");
+        if (_keptEntry?.Type == GameEntryType.Steam) _launcher.CloseActiveGame();
+        _keptGame = null;
+        _keptEntry = null;
+        game.CloseFamily(TimeSpan.FromSeconds(3));
     }
 
     private void LogVideoLinkIfDue(HidPacket packet)
@@ -1269,6 +1415,9 @@ public sealed class AppOrchestrator : IDisposable
         IsArmed = false;
         _session.DisposeAsync().AsTask().GetAwaiter().GetResult();
         OnSessionStopped();
+        _pipelineGate.Wait();
+        try { CloseKeptGame("SolarNX is closing"); }
+        finally { _pipelineGate.Release(); }
         _gamepads.Dispose();
         _touch.Dispose();
         _adaptiveBitrate.Dispose();

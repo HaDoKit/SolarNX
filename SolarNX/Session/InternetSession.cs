@@ -124,6 +124,10 @@ public sealed class InternetSession : ISessionController
         _compatibility = compatibility;
     }
 
+    // Set right before SessionStopped is raised - see ISessionController.LastStopWasDropout.
+    private volatile bool _lastStopWasDropout;
+    public bool LastStopWasDropout => _lastStopWasDropout;
+
     public PeerVersion? SessionPeer
     {
         get { lock (_lock) return _peerVersion is { IsLegacy: false } version && _toSwitch is not null ? version : null; }
@@ -504,7 +508,7 @@ public sealed class InternetSession : ISessionController
                 Logger.Log("InternetSession", $"'{device.Name}' connected from {from}");
             }
         }
-        if (endOld) EndSession("the Switch reconnected", notifySwitch: false);
+        if (endOld) EndSession("the Switch reconnected", notifySwitch: false, dropout: true);
         Send(socket, welcome, from);
     }
 
@@ -626,7 +630,7 @@ public sealed class InternetSession : ISessionController
                 inputStalled = _sessionActive && DateTime.UtcNow - _lastInputUtc > InputIdleTimeout;
                 peerGone = _peer is not null && DateTime.UtcNow - _lastFromPeerUtc > PeerIdleTimeout;
             }
-            if (inputStalled) EndSession($"no input for {InputIdleTimeout.TotalSeconds:0}s - treating the Switch as gone", notifySwitch: false);
+            if (inputStalled) EndSession($"no input for {InputIdleTimeout.TotalSeconds:0}s - treating the Switch as gone", notifySwitch: false, dropout: true);
             if (peerGone)
             {
                 lock (_lock) ForgetPeer();
@@ -635,7 +639,7 @@ public sealed class InternetSession : ISessionController
         }
     }
 
-    private void EndSession(string reason, bool notifySwitch)
+    private void EndSession(string reason, bool notifySwitch, bool dropout = false)
     {
         IPEndPoint? peer;
         lock (_lock)
@@ -649,6 +653,7 @@ public sealed class InternetSession : ISessionController
             for (var i = 0; i < 3; i++) SendSealed(socket, InternetWire.Type.End, [], peer); // a lost End would leave the Switch waiting
         }
         Logger.Log("InternetSession", $"session stopped: {reason}");
+        _lastStopWasDropout = dropout;
         SessionStopped?.Invoke();
     }
 
