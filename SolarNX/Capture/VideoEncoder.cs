@@ -246,6 +246,7 @@ public sealed class VideoEncoder : IDisposable
         Logger.Log("ffmpeg-video", $"starting: {ffmpegPath} {args}");
         _ffmpeg.Start();
         ChildProcessJob.Assign(_ffmpeg); // dies with this process even on a crash/debugger stop - see ChildProcessJob
+        GpuPriority.RaiseFor(_ffmpeg);   // ahead of a game that holds the GPU at 100% - see GpuPriority
         _ffmpeg.BeginErrorReadLine();
         _ffmpeg.BeginOutputReadLine(); // the rtp muxer prints its SDP there - read so the pipe can't fill
     }
