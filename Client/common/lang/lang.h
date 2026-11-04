@@ -113,7 +113,6 @@ typedef enum {
     Str_DbgRumble,
     Str_DbgRumbleOff,
     Str_DbgCommands,
-    Str_DbgAdaptivePreset,
     Str_DbgAuto2,
     Str_RumbleLargeOnly,
     Str_RumbleAll,

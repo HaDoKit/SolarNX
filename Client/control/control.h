@@ -55,7 +55,7 @@ typedef enum {
     DebugSetting_NvencPreset = 6,     // 0..6 = p1..p7
     DebugSetting_NvencTune = 7,       // 0 hq, 1 ll, 2 ull
     DebugSetting_TrafficPriority = 8, // 0/1
-    DebugSetting_AdaptivePreset = 9,  // 0/1 - a manual preset/tuning turns it off on the PC
+    DebugSetting_AdaptivePreset = 9,  // 0.2.5 PCs only (the adaptive preset is gone since); no longer sent
 } DebugSetting;
 
 // The PC settings' fixed lists, in order (ControlWire.DebugResolutions / DebugFps,

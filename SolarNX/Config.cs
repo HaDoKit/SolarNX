@@ -102,12 +102,12 @@ public sealed class Config
     /// tuning appear in the PC settings.</summary>
     public bool DebugMode { get; set; } = false;
 
-    /// <summary>Adaptive NVENC preset (Capture/AdaptivePresetController): p7/hq, stepping down when the
-    /// GPU can't keep up. Off: <see cref="NvencPreset"/> / <see cref="NvencTune"/> as set.</summary>
-    public bool NvencAdaptive { get; set; } = true;
-
-    /// <summary>NVENC preset p1 (fastest) .. p7 (best quality) - see EncoderSelection.EncodeArgs.</summary>
-    public string NvencPreset { get; set; } = "p4";
+    /// <summary>NVENC preset p1 (fastest) .. p7 (best quality) - see EncoderSelection.EncodeArgs.
+    /// p3 with ll tuning: fast enough to keep 60 fps next to a game that holds the GPU at 100%.
+    /// 0.2.5 had an adaptive preset (p7/hq stepping down when the encoder fell short); removed - seen
+    /// live with Valor Mortis: p7 got 22 of 60 fps, ffmpeg queued the rest (the picture on the Switch
+    /// fell ~10s behind), and every step was another encoder restart while the game was starting.</summary>
+    public string NvencPreset { get; set; } = "p3";
 
     /// <summary>NVENC tuning: ll (low latency, default), ull (ultra-low latency), hq (high quality).</summary>
     public string NvencTune { get; set; } = "ll";
@@ -147,6 +147,14 @@ public sealed class Config
                 if (cfg is not null)
                 {
                     cfg.MigrateLegacyPorts();
+                    // Saved by 0.2.5 (it had the adaptive preset): back to p3/ll once - the key is
+                    // gone from the file after this save.
+                    if (json.Contains("\"NvencAdaptive\"", StringComparison.Ordinal))
+                    {
+                        cfg.NvencPreset = "p3";
+                        cfg.NvencTune = "ll";
+                        try { cfg.Save(); } catch { /* best-effort */ }
+                    }
                     return cfg;
                 }
             }

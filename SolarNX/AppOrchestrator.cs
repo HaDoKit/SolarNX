@@ -76,10 +76,11 @@ public sealed class AppOrchestrator : IDisposable
     private GameEntry? _keptEntry;
     private System.Threading.Timer? _keptGameTimer;
 
-    // Adaptive restarts (NVENC preset step, bitrate change) are merged: requests arriving close
-    // together make one restart, and none comes sooner than AdaptiveRestartGap after the previous
-    // restart of any kind. 0.2.5 restarted the encoder for each of them separately - four restarts
-    // within five seconds while a game was starting (see AdaptivePresetController's comment).
+    // Adaptive bitrate restarts are merged: requests arriving close together make one restart, and
+    // none comes sooner than AdaptiveRestartGap after the previous restart of any kind. Seen live in
+    // 0.2.5: four encoder restarts within five seconds while Valor Mortis was starting (window
+    // capture, adaptive bitrate and the adaptive NVENC preset - since removed, see Config.NvencPreset),
+    // and the game then lost its D3D12 device.
     private static readonly TimeSpan AdaptiveRestartMerge = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan AdaptiveRestartGap = TimeSpan.FromSeconds(15);
     private readonly object _adaptiveRestartLock = new();
@@ -101,7 +102,6 @@ public sealed class AppOrchestrator : IDisposable
         _gamepads.SwapAbxy = config.SwitchButtonLayout;
         _session = CreateSession();
         _gamepads.RumbleChanged += OnGameRumble;
-        _adaptivePreset = new AdaptivePresetController(RestartForNvencStep);
         Native.QosMarking.Enabled = config.TrafficPriority;
         _adaptiveBitrate = new AdaptiveBitrateController(config, ApplyAdaptiveBitrate);
         _libraryPusher = new LibraryPusher(config, _library, AdoptSwitchButtonLayout, () => _session as InternetSession, Compatibility);
@@ -112,16 +112,7 @@ public sealed class AppOrchestrator : IDisposable
     /// <summary>Newer releases on GitHub - the home screen and the settings show them.</summary>
     public Update.UpdateChecker Updates { get; }
 
-    private readonly AdaptivePresetController _adaptivePreset;
-
-    // NVENC preset/tuning for the next encoder start: the adaptive ladder's step, or the manual setting.
-    private (string Preset, string Tune)? NvencForStart() => _config.NvencAdaptive ? _adaptivePreset.Current : null;
-
-    // A step of the adaptive preset: a merged adaptive restart - the running (possibly adaptive)
-    // bitrate carries over.
-    private void RestartForNvencStep(string reason) => RequestAdaptiveRestart(reason);
-
-    /// <summary>Asks for an encoder restart that picks up the adaptive preset/bitrate - merged with
+    /// <summary>Asks for an encoder restart that picks up the adaptive bitrate - merged with
     /// other such requests and spaced out from the previous restart (see AdaptiveRestartGap). Any
     /// restart in between (window capture, watchdog) already applies the new settings and cancels
     /// the request.</summary>
@@ -169,12 +160,9 @@ public sealed class AppOrchestrator : IDisposable
 
     private void WatchEncoder(VideoEncoder encoder)
     {
-        _adaptivePreset.EncoderStarted();
         encoder.OutputFps += fps =>
         {
             if (ReferenceEquals(encoder, _videoEncoder)) _adaptiveBitrate.OnEncoderFps(fps, _config.Fps);
-            if (_config.NvencAdaptive && encoder.ActiveEncoder == EncoderKind.Nvenc && ReferenceEquals(encoder, _videoEncoder))
-                _adaptivePreset.OnWindow(fps, _config.Fps);
         };
     }
 
@@ -325,14 +313,13 @@ public sealed class AppOrchestrator : IDisposable
         info[14] = (byte)(_config.Codec == VideoCodec.H264 ? 1 : 0);
         info[15] = (byte)(running ?? EncoderKind.Auto);
         info[16] = (byte)(_config.AutoResolution ? 0 : Math.Max(0, Array.IndexOf(ControlWire.DebugResolutions, (_config.TargetWidth, _config.TargetHeight))) + 1);
-        var nvenc = encoder?.ActiveNvenc ?? NvencForStart() ?? (_config.NvencPreset, _config.NvencTune);
+        var nvenc = encoder?.ActiveNvenc ?? (_config.NvencPreset, _config.NvencTune);
         info[17] = (byte)Math.Max(0, Array.IndexOf(EncoderSelection.NvencPresets, nvenc.Preset));
         info[18] = (byte)Math.Max(0, Array.IndexOf(EncoderSelection.NvencTunes, nvenc.Tune));
         var flags = ControlWire.DebugInfoFlags.None;
         if (_config.AdaptiveBitrate) flags |= ControlWire.DebugInfoFlags.AdaptiveBitrate;
         if (_config.TrafficPriority) flags |= ControlWire.DebugInfoFlags.TrafficPriority;
         if (running == EncoderKind.Nvenc) flags |= ControlWire.DebugInfoFlags.Nvenc;
-        if (_config.NvencAdaptive) flags |= ControlWire.DebugInfoFlags.AdaptivePreset;
         info[19] = (byte)flags;
         info[32] = (byte)name.Length;
         name.CopyTo(info, 33);
@@ -368,15 +355,12 @@ public sealed class AppOrchestrator : IDisposable
                 break;
             case ControlWire.DebugSetting.NvencPreset when value >= 0 && value < EncoderSelection.NvencPresets.Length:
                 _config.NvencPreset = EncoderSelection.NvencPresets[value];
-                _config.NvencAdaptive = false; // a manual choice
                 break;
             case ControlWire.DebugSetting.NvencTune when value >= 0 && value < EncoderSelection.NvencTunes.Length:
                 _config.NvencTune = EncoderSelection.NvencTunes[value];
-                _config.NvencAdaptive = false;
                 break;
             case ControlWire.DebugSetting.AdaptivePreset:
-                _config.NvencAdaptive = value != 0;
-                break;
+                return; // removed after 0.2.5 - a 0.2.5 Switch's debug menu may still send it
             case ControlWire.DebugSetting.TrafficPriority:
                 _config.TrafficPriority = value != 0;
                 Native.QosMarking.Enabled = _config.TrafficPriority;
@@ -773,11 +757,10 @@ public sealed class AppOrchestrator : IDisposable
                 else startWindow = IntPtr.Zero;
             }
 
-            _adaptivePreset.SessionStarted();
             lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
             _videoEncoder = new VideoEncoder(_config);
             WatchEncoder(_videoEncoder);
-            _videoEncoder.Start(captureWindow: startWindow, streamSize: CurrentStreamSize(), nvencOverride: NvencForStart());
+            _videoEncoder.Start(captureWindow: startWindow, streamSize: CurrentStreamSize());
             _lastVideoRestartUtc = DateTime.UtcNow;
             _adaptiveBitrate.Start(_config.BitrateKbps);
             SendDebugInfo();
@@ -859,7 +842,7 @@ public sealed class AppOrchestrator : IDisposable
             _videoEncoder?.Stop();
             _videoEncoder = new VideoEncoder(_config);
             WatchEncoder(_videoEncoder);
-            _videoEncoder.Start(bitrateKbpsOverride: carryOverBitrate, captureWindow: carryOverWindow, streamSize: CurrentStreamSize(), nvencOverride: NvencForStart());
+            _videoEncoder.Start(bitrateKbpsOverride: carryOverBitrate, captureWindow: carryOverWindow, streamSize: CurrentStreamSize());
             _lastVideoRestartUtc = DateTime.UtcNow;
             _adaptiveBitrate.EncoderRestarted();
             SendDebugInfo();
