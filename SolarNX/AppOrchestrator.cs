@@ -63,6 +63,8 @@ public sealed class AppOrchestrator : IDisposable
     private System.Threading.Timer? _libraryWatcher;
     private IntPtr _libraryWindow; // the game's main window as last focused/captured
     private int _libraryDeadTicks;
+    private DateTime _libraryWindowSinceUtc; // when _libraryWindow became the game's main window
+    private static readonly TimeSpan CaptureWindowSettle = TimeSpan.FromSeconds(20);
 
     // Internet mode: a library game whose session ended because the link dropped (see
     // ISessionController.LastStopWasDropout) keeps running this long. Seen live over mobile data: a
@@ -1215,15 +1217,24 @@ public sealed class AppOrchestrator : IDisposable
             {
                 var first = _libraryWindow == IntPtr.Zero;
                 _libraryWindow = hwnd;
+                _libraryWindowSinceUtc = DateTime.UtcNow;
                 Logger.Log("AppOrchestrator", $"library game main window is now hwnd={hwnd} - giving it focus");
                 SteamLauncher.ForceForegroundWindow(hwnd);
-
-                if (_libraryEntry?.CaptureGameWindow == true)
-                {
-                    _touch.TargetWindow = hwnd;
-                    RestartVideoEncoder("capturing the game window", captureWindowOverride: hwnd);
-                }
                 if (first) ScheduleDelayedAudioRestart("library game launched");
+            }
+
+            // The capture moves to the game's window only once that window has stayed the main one
+            // for CaptureWindowSettle - until then the whole monitor is streamed. Seen live: Valor
+            // Mortis (Unreal 5, D3D12) lost its GPU device 9s after the capture was pointed at its
+            // brand-new window, while the game was still creating its swap chain and compiling
+            // shaders; started without SolarNX it never crashed. Launchers' splash windows that are
+            // replaced within seconds don't get a capture restart of their own either.
+            if (hwnd != IntPtr.Zero && hwnd == _libraryWindow && _libraryEntry?.CaptureGameWindow == true
+                && _videoEncoder is { } current && current.CaptureWindow != hwnd
+                && DateTime.UtcNow - _libraryWindowSinceUtc >= CaptureWindowSettle && !GameLauncher.IsMinimized(hwnd))
+            {
+                _touch.TargetWindow = hwnd;
+                RestartVideoEncoder($"capturing the game window (its main window for {CaptureWindowSettle.TotalSeconds:0}s)", captureWindowOverride: hwnd);
             }
         }
         catch (Exception ex)
