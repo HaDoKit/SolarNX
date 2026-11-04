@@ -211,6 +211,7 @@ public sealed class VideoEncoder : IDisposable
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                RedirectStandardInput = true, // "q" - see Stop
                 UseShellExecute = false,
                 CreateNoWindow = true,
             },
@@ -251,14 +252,30 @@ public sealed class VideoEncoder : IDisposable
         _ffmpeg.BeginOutputReadLine(); // the rtp muxer prints its SDP there - read so the pipe can't fill
     }
 
+    private const int GracefulStopTimeoutMs = 1500;
+
     public void Stop()
     {
         try
         {
-            if (_ffmpeg is { HasExited: false })
+            // Ask ffmpeg to quit ("q" on stdin) and kill it only if it doesn't. Seen live: nearly every
+            // NVIDIA driver reset (nvlddmkm event 153) that took Valor Mortis' D3D12 device down came
+            // the same second ffmpeg was killed outright - mid-capture, with its Windows.Graphics.Capture
+            // session and NVENC session still open. Quitting, ffmpeg closes both itself.
+            if (_ffmpeg is { HasExited: false } running)
             {
-                _ffmpeg.Kill();
-                _ffmpeg.WaitForExit(2000);
+                try
+                {
+                    running.StandardInput.Write('q');
+                    running.StandardInput.Flush();
+                }
+                catch { /* stdin already gone - kill below */ }
+                if (!running.WaitForExit(GracefulStopTimeoutMs))
+                {
+                    Logger.Log("ffmpeg-video", $"did not quit within {GracefulStopTimeoutMs}ms - killing");
+                    running.Kill();
+                    running.WaitForExit(2000);
+                }
             }
         }
         catch { /* best-effort teardown */ }

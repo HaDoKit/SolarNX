@@ -33,16 +33,39 @@ public static class GpuPriority
             Logger.Log("GpuPriority", $"CPU priority for pid={process.Id} not raised: {ex.Message}");
         }
 
-        try
+        // Right after CreateProcess the call fails with STATUS_INVALID_PARAMETER (0xC000000D, seen
+        // live) - the new process isn't initialized yet. A few tries over the first seconds.
+        _ = Task.Run(async () =>
         {
-            var status = D3DKMTSetProcessSchedulingPriorityClass(process.Handle, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
-            if (status != 0)
-                Logger.Log("GpuPriority", $"GPU priority for pid={process.Id} not raised: NTSTATUS 0x{status:X8}");
-        }
-        catch (Exception ex)
-        {
-            Logger.Log("GpuPriority", $"GPU priority for pid={process.Id} not raised: {ex.Message}");
-        }
+            var status = 0;
+            for (var attempt = 0; attempt < RetryDelaysMs.Length; attempt++)
+            {
+                await Task.Delay(RetryDelaysMs[attempt]);
+                try
+                {
+                    if (process.HasExited) return;
+                    status = D3DKMTSetProcessSchedulingPriorityClass(process.Handle, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("GpuPriority", $"GPU priority for pid={SafeId(process)} not raised: {ex.Message}");
+                    return;
+                }
+                if (status == 0)
+                {
+                    Logger.Log("GpuPriority", $"pid={SafeId(process)}: GPU priority high");
+                    return;
+                }
+            }
+            Logger.Log("GpuPriority", $"GPU priority for pid={SafeId(process)} not raised: NTSTATUS 0x{status:X8}");
+        });
+    }
+
+    private static readonly int[] RetryDelaysMs = [100, 250, 500, 1000, 2000];
+
+    private static string SafeId(Process process)
+    {
+        try { return process.Id.ToString(); } catch { return "?"; }
     }
 
     // Returns an NTSTATUS (0 = success).
