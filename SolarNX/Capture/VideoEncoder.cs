@@ -214,7 +214,14 @@ public sealed class VideoEncoder : IDisposable
             // SPS/PPS in front of every keyframe, whichever encoder - the Switch has no other way to
             // get them (no SDP), and needs them to start decoding at any keyframe.
             "-bsf:v dump_extra=freq=keyframe",
-            $"-b:v {bitrate} -minrate {bitrate} -maxrate {bitrate} -bufsize {bitrate}",
+            // VBV buffer of VbvFrames frames, not a whole second: it bounds the largest frame. With
+            // -bufsize = one second's bitrate a keyframe of a detailed scene reached ~200KB at 8 Mbps
+            // (measured: ~146 datagrams, ~175 with parity, out within a few ms) - seen live as
+            // Valor Mortis' video cutscenes freezing on the Switch: "1 datagram rebuilt, 80 frames
+            // lost", i.e. whole keyframes gone in the burst, the picture held until the next one,
+            // which was as big. Four frames: keyframes measured at <=62KB (44 datagrams), ordinary
+            // frames unchanged.
+            $"-b:v {bitrate} -minrate {bitrate} -maxrate {bitrate} -bufsize {Math.Max(200, bitrateKbps * VbvFrames / Math.Max(1, _config.Fps))}k",
             // -flush_packets 1: pushes each encoded packet onto the socket immediately instead of
             // letting ffmpeg's own output muxer batch them up first.
             "-flush_packets 1",
@@ -269,6 +276,9 @@ public sealed class VideoEncoder : IDisposable
     }
 
     private const int GracefulStopTimeoutMs = 1500;
+
+    // See the -bufsize argument in Start.
+    private const int VbvFrames = 4;
 
     public void Stop()
     {
