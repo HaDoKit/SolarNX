@@ -20,11 +20,12 @@ namespace SolarNX.Session;
 /// game starved the PC, the encoder fell to ~14 fps, the Switch counted the missing frames as lost,
 /// and the bitrate went down - one more encoder restart on top of the preset's and the window
 /// capture's, while the game was starting. So no decision is made:
-/// - during <see cref="WarmUp"/> after a session starts (games load then);
 /// - for a window in which this PC's encoder fell short of its frame rate (<see cref="OnEncoderFps"/>)
 ///   - frames that were never encoded are not a link problem;
 /// - for the window in which the encoder was restarted (<see cref="EncoderRestarted"/>) - the Switch
 ///   loses a frame or two over every restart, whoever asked for it.
+/// A one-minute warm-up after each session start was tried as well and dropped: seen live over
+/// Wi-Fi, real losses in a video cutscene (37 frames in 10s at 8 Mbps) went unanswered for 35s.
 /// </summary>
 public sealed class AdaptiveBitrateController : IDisposable
 {
@@ -36,10 +37,7 @@ public sealed class AdaptiveBitrateController : IDisposable
     // Minimum time between two bitrate changes, in either direction - a change is itself a brief
     // disruption (an ffmpeg restart), so this must not fire every single evaluation tick under
     // sustained bad conditions or the encoder would spend more time restarting than encoding.
-    private static readonly TimeSpan MinChangeInterval = TimeSpan.FromSeconds(20);
-
-    // See the class comment.
-    private static readonly TimeSpan WarmUp = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan MinChangeInterval = TimeSpan.FromSeconds(10);
 
     // Encoder output below this share of the target frame rate means the PC itself is too busy.
     private const double EncoderStarvedRatio = 0.8;
@@ -82,7 +80,6 @@ public sealed class AdaptiveBitrateController : IDisposable
     private int _currentBitrateKbps;
     private DateTime _lastChangeUtc = DateTime.MinValue;
     private int _goodWindowStreak;
-    private DateTime _warmUpEndsUtc = DateTime.MinValue;
     private bool _skipWindow;   // the encoder restarted or starved during the current window
 
     /// <summary>The bitrate the encoder should run at now - a restart for another reason keeps it.</summary>
@@ -113,7 +110,6 @@ public sealed class AdaptiveBitrateController : IDisposable
             _goodWindowStreak = 0;
             _lastChangeUtc = DateTime.MinValue;
             _latestPacket = null;
-            _warmUpEndsUtc = DateTime.UtcNow + WarmUp;
             _skipWindow = false;
         }
         _timer.Change(EvaluationInterval, EvaluationInterval);
@@ -167,7 +163,7 @@ public sealed class AdaptiveBitrateController : IDisposable
             // mid-session) - otherwise the first window after re-enabling would diff against
             // counters from whenever it was last on, misreading stale history as a fresh burst of
             // link failures.
-            var skip = _skipWindow || DateTime.UtcNow < _warmUpEndsUtc;
+            var skip = _skipWindow;
             _skipWindow = false;
             if (!_baselineCaptured || !_wasEnabledLastTick || skip)
             {
