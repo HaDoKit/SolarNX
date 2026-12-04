@@ -48,17 +48,37 @@ static HidSixAxisSensorHandle s_sixaxisHandheld; // player 1 only, always runnin
 static HidSixAxisSensorHandle s_sixaxisFullKey[INPUT_MAX_CONTROLLERS];
 static HidSixAxisSensorHandle s_sixaxisJoyDualLeft[INPUT_MAX_CONTROLLERS];
 static HidSixAxisSensorHandle s_sixaxisJoyDualRight[INPUT_MAX_CONTROLLERS];
+static HidSixAxisSensorHandle s_sixaxisJoyLeft[INPUT_MAX_CONTROLLERS];
+static HidSixAxisSensorHandle s_sixaxisJoyRight[INPUT_MAX_CONTROLLERS];
 
 typedef enum {
     SixaxisSlot_None,
     SixaxisSlot_FullKey,
     SixaxisSlot_JoyDualLeft,
     SixaxisSlot_JoyDualRight,
+    SixaxisSlot_JoyLeft,
+    SixaxisSlot_JoyRight,
 } SixaxisSlot;
 
 // Which non-handheld handle is currently started for player i, if any (SixaxisSlot_None = none
 // started right now).
 static SixaxisSlot s_sixaxisSlot[INPUT_MAX_CONTROLLERS];
+
+// Diary: hidGetSixAxisSensorStates returns 0 when no *new* sample is queued since the last read.
+// At 120 Hz that happens regularly (the sensor samples slower than the HID loop), and previously
+// the whole packet had been memset to zero, so accel/gyro briefly collapsed to 0 and the host saw
+// motion "fall through"/jitter. Keep the last valid sample per player and replay it on a miss; the
+// cache is invalidated whenever the source changes (handheld <-> pad, slot switch, disconnect), so a
+// stale reading is never carried across controllers or styles.
+typedef struct {
+    bool valid;
+    float accelX, accelY, accelZ;
+    float gyroX, gyroY, gyroZ;
+} SixaxisCache;
+static SixaxisCache s_sixaxisCache[INPUT_MAX_CONTROLLERS];
+// Where readSixaxis got the last sample from, to detect a source switch (handheld vs pad slot).
+typedef enum { SixaxisSource_None, SixaxisSource_Handheld, SixaxisSource_Slot } SixaxisSource;
+static SixaxisSource s_sixaxisSource[INPUT_MAX_CONTROLLERS];
 
 // Holding Minus (alone - Minus+Plus is the host's Guide/Steam-button chord) this long on any
 // controller leaves the stream for the app-selection menu - see appRequestMenu. 3s for every target,
@@ -72,10 +92,19 @@ static bool s_menuHoldNeedsRelease = false; // already fired - wait for a releas
 // Pro Controller's two motors. Handles for every style are fetched once; inputRead() sends to the
 // style the player has right now. The levels arrive from the PC on another thread, so they sit in
 // atomics: (large << 8) | small per player.
-typedef enum { RumbleStyle_None, RumbleStyle_Handheld, RumbleStyle_FullKey, RumbleStyle_JoyDual } RumbleStyle;
+typedef enum {
+    RumbleStyle_None,
+    RumbleStyle_Handheld,
+    RumbleStyle_FullKey,
+    RumbleStyle_JoyDual,
+    RumbleStyle_JoyLeft,
+    RumbleStyle_JoyRight,
+} RumbleStyle;
 static HidVibrationDeviceHandle s_vibHandheld[2];
 static HidVibrationDeviceHandle s_vibFullKey[INPUT_MAX_CONTROLLERS][2];
 static HidVibrationDeviceHandle s_vibJoyDual[INPUT_MAX_CONTROLLERS][2];
+static HidVibrationDeviceHandle s_vibJoyLeft[INPUT_MAX_CONTROLLERS][2];
+static HidVibrationDeviceHandle s_vibJoyRight[INPUT_MAX_CONTROLLERS][2];
 static bool s_vibReady = false;
 static atomic_uint s_rumbleTarget[INPUT_MAX_CONTROLLERS];
 static uint32_t s_rumbleApplied[INPUT_MAX_CONTROLLERS];
@@ -257,18 +286,46 @@ bool inputInit(void)
         hidGetSixAxisSensorHandles(joyDualHandles, 2, s_npadIds[i], HidNpadStyleTag_NpadJoyDual);
         s_sixaxisJoyDualLeft[i] = joyDualHandles[0];
         s_sixaxisJoyDualRight[i] = joyDualHandles[1];
+
+        // Single Joy-Con styles (one half used on its own) have their own one-handle-per-style
+        // sensor - previously they had no motion at all. Fetched here like the others; started
+        // lazily by updateSixaxisSlot when that style is actually current.
+        hidGetSixAxisSensorHandles(&s_sixaxisJoyLeft[i], 1, s_npadIds[i], HidNpadStyleTag_NpadJoyLeft);
+        hidGetSixAxisSensorHandles(&s_sixaxisJoyRight[i], 1, s_npadIds[i], HidNpadStyleTag_NpadJoyRight);
     }
 
-    Result rc = hidInitializeVibrationDevices(s_vibHandheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
-    for (int i = 0; i < INPUT_MAX_CONTROLLERS && R_SUCCEEDED(rc); i++)
+    // Diary: vibration used to be all-or-nothing - the first failed hidInitializeVibrationDevices
+    // (very common: a style/player that isn't connected) left s_vibReady false and killed rumble for
+    // every style, including ones that had initialised fine. Initialise each style independently and
+    // only report "no rumble" when literally every call failed.
+    bool vibAny = false;
+    Result rc;
+
+    rc = hidInitializeVibrationDevices(s_vibHandheld, 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    logWrite("input", "vib handheld: %s (0x%x)", R_SUCCEEDED(rc) ? "ok" : "failed", rc);
+    vibAny |= R_SUCCEEDED(rc);
+
+    for (int i = 0; i < INPUT_MAX_CONTROLLERS; i++)
     {
         rc = hidInitializeVibrationDevices(s_vibFullKey[i], 2, s_npadIds[i], HidNpadStyleTag_NpadFullKey);
-        if (R_SUCCEEDED(rc))
-            rc = hidInitializeVibrationDevices(s_vibJoyDual[i], 2, s_npadIds[i], HidNpadStyleTag_NpadJoyDual);
+        logWrite("input", "vib p%d FullKey: %s (0x%x)", i + 1, R_SUCCEEDED(rc) ? "ok" : "failed", rc);
+        vibAny |= R_SUCCEEDED(rc);
+
+        rc = hidInitializeVibrationDevices(s_vibJoyDual[i], 2, s_npadIds[i], HidNpadStyleTag_NpadJoyDual);
+        logWrite("input", "vib p%d JoyDual: %s (0x%x)", i + 1, R_SUCCEEDED(rc) ? "ok" : "failed", rc);
+        vibAny |= R_SUCCEEDED(rc);
+
+        rc = hidInitializeVibrationDevices(s_vibJoyLeft[i], 2, s_npadIds[i], HidNpadStyleTag_NpadJoyLeft);
+        logWrite("input", "vib p%d JoyLeft: %s (0x%x)", i + 1, R_SUCCEEDED(rc) ? "ok" : "failed", rc);
+        vibAny |= R_SUCCEEDED(rc);
+
+        rc = hidInitializeVibrationDevices(s_vibJoyRight[i], 2, s_npadIds[i], HidNpadStyleTag_NpadJoyRight);
+        logWrite("input", "vib p%d JoyRight: %s (0x%x)", i + 1, R_SUCCEEDED(rc) ? "ok" : "failed", rc);
+        vibAny |= R_SUCCEEDED(rc);
     }
-    s_vibReady = R_SUCCEEDED(rc);
+    s_vibReady = vibAny;
     if (!s_vibReady)
-        logWrite("input", "vibration devices unavailable (0x%x) - no rumble", rc);
+        logWrite("input", "no vibration devices available - no rumble");
 
     logWrite("input", "pad/touch/sixaxis ready for up to %d controllers", INPUT_MAX_CONTROLLERS);
     return true;
@@ -292,6 +349,10 @@ static RumbleStyle currentRumbleStyle(int i)
         return RumbleStyle_FullKey;
     if (styleSet & HidNpadStyleTag_NpadJoyDual)
         return RumbleStyle_JoyDual;
+    if (styleSet & HidNpadStyleTag_NpadJoyLeft)
+        return RumbleStyle_JoyLeft;
+    if (styleSet & HidNpadStyleTag_NpadJoyRight)
+        return RumbleStyle_JoyRight;
     return RumbleStyle_None;
 }
 
@@ -302,6 +363,8 @@ static const HidVibrationDeviceHandle *rumbleHandles(int i, RumbleStyle style)
     case RumbleStyle_Handheld: return s_vibHandheld;
     case RumbleStyle_FullKey:  return s_vibFullKey[i];
     case RumbleStyle_JoyDual:  return s_vibJoyDual[i];
+    case RumbleStyle_JoyLeft:  return s_vibJoyLeft[i];
+    case RumbleStyle_JoyRight: return s_vibJoyRight[i];
     default:                   return NULL;
     }
 }
@@ -362,6 +425,8 @@ static HidSixAxisSensorHandle sixaxisHandleForSlot(int i, SixaxisSlot slot)
     {
         case SixaxisSlot_JoyDualLeft:  return s_sixaxisJoyDualLeft[i];
         case SixaxisSlot_JoyDualRight: return s_sixaxisJoyDualRight[i];
+        case SixaxisSlot_JoyLeft:      return s_sixaxisJoyLeft[i];
+        case SixaxisSlot_JoyRight:     return s_sixaxisJoyRight[i];
         case SixaxisSlot_FullKey:
         case SixaxisSlot_None:
         default:                       return s_sixaxisFullKey[i];
@@ -394,11 +459,25 @@ static void updateSixaxisSlot(int i)
                 else if (attrib & HidNpadAttribute_IsRightConnected)
                     desired = SixaxisSlot_JoyDualRight;
             }
+            // A single Joy-Con used on its own reports JoyLeft/JoyRight - these had no motion
+            // before; give each its own one-handle slot (still only one active per player).
+            else if (styleSet & HidNpadStyleTag_NpadJoyLeft)
+            {
+                desired = SixaxisSlot_JoyLeft;
+            }
+            else if (styleSet & HidNpadStyleTag_NpadJoyRight)
+            {
+                desired = SixaxisSlot_JoyRight;
+            }
         }
     }
 
     if (desired == s_sixaxisSlot[i])
         return;
+
+    // A different handle is about to be read: drop the cached sample so the first packet after the
+    // switch can't replay the previous controller's motion (see s_sixaxisCache's diary note).
+    s_sixaxisCache[i].valid = false;
 
     if (s_sixaxisSlot[i] != SixaxisSlot_None)
         hidStopSixAxisSensor(sixaxisHandleForSlot(i, s_sixaxisSlot[i]));
@@ -415,16 +494,46 @@ static void updateSixaxisSlot(int i)
 // (leaves them zeroed) if nothing is connected/readable.
 static void readSixaxis(int i, SolarNxControllerState *dst)
 {
-    HidSixAxisSensorState sixaxis = {0};
-    bool got = false;
-
+    // Which source this player's motion is coming from right now. A change here means the cache
+    // holds another controller's/style's reading and must be dropped (handheld <-> pad, or a pad
+    // disconnecting). Slot-to-slot changes are dropped in updateSixaxisSlot.
+    SixaxisSource source = SixaxisSource_None;
     if (i == 0 && (padGetStyleSet(&s_pads[0]) & HidNpadStyleTag_NpadHandheld))
-        got = hidGetSixAxisSensorStates(s_sixaxisHandheld, &sixaxis, 1) > 0;
+        source = SixaxisSource_Handheld;
     else if (s_sixaxisSlot[i] != SixaxisSlot_None)
+        source = SixaxisSource_Slot;
+
+    if (source != s_sixaxisSource[i])
+    {
+        s_sixaxisCache[i].valid = false;
+        s_sixaxisSource[i] = source;
+    }
+
+    if (source == SixaxisSource_None)
+        return;
+
+    HidSixAxisSensorState sixaxis = {0};
+    bool got;
+    if (source == SixaxisSource_Handheld)
+        got = hidGetSixAxisSensorStates(s_sixaxisHandheld, &sixaxis, 1) > 0;
+    else
         got = hidGetSixAxisSensorStates(sixaxisHandleForSlot(i, s_sixaxisSlot[i]), &sixaxis, 1) > 0;
 
     if (!got)
+    {
+        // No fresh sample this tick (the sensor runs slower than the 120 Hz HID loop). Replay the
+        // last valid one instead of letting the packet fall back to the memset zeros.
+        SixaxisCache *cache = &s_sixaxisCache[i];
+        if (!cache->valid)
+            return;
+        dst->accelX = cache->accelX;
+        dst->accelY = cache->accelY;
+        dst->accelZ = cache->accelZ;
+        dst->gyroX = cache->gyroX;
+        dst->gyroY = cache->gyroY;
+        dst->gyroZ = cache->gyroZ;
         return;
+    }
 
     // libnx reports acceleration in g and angular_velocity in rad/s. The host's DS4 output path
     // (VirtualGamepad.cs's ApplyDs4State) multiplies gyro by 180/pi to get deg/s and accel by a
@@ -436,6 +545,36 @@ static void readSixaxis(int i, SolarNxControllerState *dst)
     dst->gyroX = sixaxis.angular_velocity.x;
     dst->gyroY = sixaxis.angular_velocity.y;
     dst->gyroZ = sixaxis.angular_velocity.z;
+
+    s_sixaxisCache[i].valid = true;
+    s_sixaxisCache[i].accelX = dst->accelX;
+    s_sixaxisCache[i].accelY = dst->accelY;
+    s_sixaxisCache[i].accelZ = dst->accelZ;
+    s_sixaxisCache[i].gyroX = dst->gyroX;
+    s_sixaxisCache[i].gyroY = dst->gyroY;
+    s_sixaxisCache[i].gyroZ = dst->gyroZ;
+}
+
+// Diary: a single Joy-Con (JoyLeft/JoyRight style) reports its shoulder buttons as SL/SR at libnx
+// bits 24-27. The wire format's heldKeys is a 16-bit value (the host reads a ushort), so those bits
+// are masked off in inputRead and the buttons were silently lost. Map them onto the ordinary L/R
+// bits, but ONLY for the matching single-Joy-Con style: a left Joy-Con's SL/SR -> L, a right one's
+// -> R. Handheld/FullKey/JoyDual keep their real L/R and are deliberately untouched, so a paired
+// Joy-Con (JoyDual) never doubles its shoulder buttons. The wire format itself is unchanged.
+static u64 mapJoyConShoulders(int i, u64 buttons)
+{
+    u64 styleSet = padGetStyleSet(&s_pads[i]);
+    if (styleSet & HidNpadStyleTag_NpadJoyLeft)
+    {
+        if (buttons & (HidNpadButton_LeftSL | HidNpadButton_LeftSR))
+            buttons |= HidNpadButton_L;
+    }
+    else if (styleSet & HidNpadStyleTag_NpadJoyRight)
+    {
+        if (buttons & (HidNpadButton_RightSL | HidNpadButton_RightSR))
+            buttons |= HidNpadButton_R;
+    }
+    return buttons;
 }
 
 void inputRead(SolarNxHidPacket *pkt)
@@ -474,8 +613,12 @@ void inputRead(SolarNxHidPacket *pkt)
         if ((buttons & DEBUG_CHORD) == DEBUG_CHORD)
             chordHeld = true;
         u64 sent = debug ? filterMinusPlus(i, buttons, now) : buttons;
+        sent = mapJoyConShoulders(i, sent);
         pkt->controllers[i].heldKeys = (uint32_t)(sent & 0xFFFFu);
-        if ((buttons & HidNpadButton_Minus) && !(buttons & HidNpadButton_Plus))
+        // The hold-Minus back-to-menu gesture belongs to player 1 only. Previously any pad could
+        // arm it, so in multiplayer another player holding Minus could yank everyone to the menu.
+        // Player 1's own Plus is excluded here; any pad's Plus is excluded below via allButtons.
+        if (i == 0 && (buttons & HidNpadButton_Minus) && !(buttons & HidNpadButton_Plus))
             minusHeldAlone = true;
 
         HidAnalogStickState left = padGetStickPos(&s_pads[i], 0);
@@ -490,6 +633,11 @@ void inputRead(SolarNxHidPacket *pkt)
         readSixaxis(i, &pkt->controllers[i]);
     }
     pkt->controllerCount = connectedCount;
+
+    // Plus is the other half of the host's Guide/Steam chord. If any pad holds Plus, the hold-Minus
+    // gesture must not fire (the per-player check above only covers player 1's own Plus), otherwise
+    // a Guide chord on another controller could open the menu mid-session.
+    minusHeldAlone = minusHeldAlone && !(allButtons & HidNpadButton_Plus);
 
     // The debug chord toggles the menu once per press (all four have to be let go to toggle again).
     if (debug && chordHeld && !s_debugChordLatched)
@@ -535,6 +683,13 @@ void inputRead(SolarNxHidPacket *pkt)
         // arrive pre-normalized to a 1280x720 reference frame". No rescale needed.
         pkt->touchX1 = touch.touches[0].x;
         pkt->touchY1 = touch.touches[0].y;
+    }
+    // While the debug menu owns the controller the PC must get no input - that already zeroes the
+    // pads/sticks above, but touch was still leaking through to the host. Clear it here too.
+    if (menuOpen)
+    {
+        pkt->touchX1 = 0;
+        pkt->touchY1 = 0;
     }
 
     // Chosen once via menu.c's runAppSelectMenu(), before the HID send loop ever starts - see

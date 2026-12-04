@@ -86,8 +86,23 @@ public static class PairedDevices
     private static void Save(List<PairedDevice> devices)
     {
         _devices = devices;
-        var stored = devices.Select(d => new StoredDevice(d.DeviceId, d.Name,
-            Convert.ToBase64String(ProtectedData.Protect(d.Key, null, DataProtectionScope.CurrentUser)), d.PairedUtc));
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(stored, new JsonSerializerOptions { WriteIndented = true }));
+        // Engineering diary: same contract as Config.Save - never throws, and never leaves a
+        // half-written paired-devices.json behind. A DPAPI Protect failure (or a locked/disk-full
+        // file) used to escape Add/RemoveAll into the network/UI caller; now it is logged and the
+        // previous file stays untouched. Temp + File.Replace with the old file kept as .bak.
+        var tempPath = FilePath + ".tmp";
+        try
+        {
+            var stored = devices.Select(d => new StoredDevice(d.DeviceId, d.Name,
+                Convert.ToBase64String(ProtectedData.Protect(d.Key, null, DataProtectionScope.CurrentUser)), d.PairedUtc));
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(stored, new JsonSerializerOptions { WriteIndented = true }));
+            if (File.Exists(FilePath)) File.Replace(tempPath, FilePath, FilePath + ".bak", ignoreMetadataErrors: true);
+            else File.Move(tempPath, FilePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("PairedDevices", $"failed to save {FilePath}: {ex.Message}");
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+        }
     }
 }

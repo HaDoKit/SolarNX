@@ -227,83 +227,180 @@ public readonly record struct HidFrame(HidPacket? Packet, SolarNX.Session.Contro
 /// The original main.js end-marker is a substring match on a hex string, not byte-aligned, so instead
 /// of reproducing that exact (ambiguous) pattern we rely on the unambiguous start markers + known
 /// lengths and resync on the next start marker for whatever trailing bytes follow.
+///
+/// Implementation history (why a ring buffer): the first version buffered every byte in a
+/// <c>List&lt;byte&gt;</c> and, per incoming chunk, re-ran a hand-written IndexOf over the WHOLE
+/// buffer for both markers and parsed packets via GetRange().ToArray() - O(buffered bytes × 8) per
+/// chunk plus a fresh 224-byte array per packet, all on the session's read thread at ~120 packets/s
+/// (~2 Feed calls per packet at realistic read sizes). The parser is now a fixed ring buffer with
+/// monotonic head/tail/scan positions: each candidate byte is tested as a marker start exactly once,
+/// no byte is copied out of the ring for scanning, and a packet is parsed from one contiguous
+/// 224-byte staging copy (a plain memcpy; the resulting HidPacket object graph is still allocated
+/// per packet - it is the public API every consumer holds). Wire sizes are mirrored by hand from
+/// Client/network/network.h (SOLARNX_HID_MARKER_SIZE 8, SOLARNX_HID_PAYLOAD_SIZE 224, enforced by
+/// _Static_assert there) and Client/control/control.h (CONTROL_MAX_PAYLOAD 1024) - the two repos
+/// have no shared build, so those constants are the only cross-check.
+///
+/// Resync semantics (identical to the old implementation): the earliest of the two markers wins;
+/// garbage before any marker is discarded; a marker with an invalid control length is skipped whole
+/// (scanning resumes right after its 8 bytes, and candidates starting inside a skipped marker are
+/// never tested - 8x0xFF cannot start inside 8x0xFE anyway); a frame that hasn't fully arrived
+/// waits, keeping everything from its marker on.
 /// </summary>
 public sealed class HidFrameReader
 {
-    private static readonly byte[] StartMarker = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    private static readonly byte[] ControlMarker = SolarNX.Session.ControlWire.ClientMarker;
+    private const int MarkerLength = 8;
 
-    private readonly List<byte> _buffer = new();
+    // The longest unit that can sit half-received in the buffer: control marker + u16 length +
+    // type + the largest payload (a HID packet's 8+224 is shorter).
+    private const int MaxPendingUnit = MarkerLength + 2 + 1 + SolarNX.Session.ControlWire.MaxPayload;
 
-    // Takes a plain array/length rather than Span<byte>: iterator methods (this uses yield)
-    // cannot declare or use ref struct types like Span<T> anywhere in their body.
-    public IEnumerable<HidFrame> Feed(byte[] chunk, int length)
+    // Power of two, so ring indexing is a plain mask. Sized above the worst realistic combination:
+    // a half-received unit (MaxPendingUnit = 1035) plus the largest read chunk the hot path feeds
+    // (SessionController reads 4096 at a time) - so on a protocol-respecting Switch the overflow
+    // guard below can never fire. It exists purely as a bounded-memory safety net.
+    private const int Capacity = 8192;
+    private const int Mask = Capacity - 1;
+
+    private readonly byte[] _ring = new byte[Capacity];
+    private readonly byte[] _stage = new byte[HidPacket.PayloadSize]; // contiguous copy for HidPacket.Parse
+
+    // Monotonic positions into the (masked) ring - far less bookkeeping than index+count pairs.
+    private long _start; // oldest retained byte
+    private long _end;   // one past the newest appended byte
+    private long _scan;  // next candidate position to test as a marker start
+
+    /// <summary>Feeds a read chunk into the buffer. Hot-path entry, allocation-free; frames are
+    /// then drained with <see cref="TryRead"/>.</summary>
+    public void Append(byte[] chunk, int length)
     {
-        for (var i = 0; i < length; i++) _buffer.Add(chunk[i]);
+        // A chunk at least as large as the whole ring cannot be appended at all: the copy loop
+        // below would wrap around and self-erase its own earlier bytes, and _end would advance past
+        // what the ring can address consistently - breaking `_end - _start <= Capacity` and every
+        // later read. So this case is handled up front: keep only the chunk's LAST Capacity bytes
+        // and resync from zero. Everything still buffered is dropped, including any half-received
+        // frame - one lost frame beats a corrupted ring; the marker scan then starts clean and the
+        // ordinary resync logic finds the next real marker. The only live caller sends at most
+        // SessionController's 4096-byte reads, so this guards the public API, not the hot path.
+        if (length >= Capacity)
+        {
+            var skip = length - Capacity;
+            _scan = _start = _end;
+            for (var i = 0; i < Capacity; i++)
+                _ring[(_end + i) & Mask] = chunk[skip + i];
+            _end += Capacity;
+            return;
+        }
+        // Overflow policy: never grow without bound the way the old List-based parser would have.
+        // Reachable only with a peer flooding garbage (a pending unit can never legitimately
+        // exceed MaxPendingUnit, see Capacity above). History: this used to drop just enough of
+        // the OLDEST bytes for the chunk to fit and merely clamp _scan rightwards - but a drop
+        // that lands between a marker and its payload tail orphans that frame's end, and the next
+        // marker further right could then be read with the wrong (older) body: one possible false
+        // frame per overflow. So ANY overflow now drops the whole retained span and resyncs the
+        // scan with it (_scan = _start = _end): the chunk appended below is scanned from its very
+        // first byte. Feed()'s equivalence with the old parser is unchanged on every
+        // non-overflowing path - the semantics only change in this overflow scenario.
+        if (_end - _start + length > Capacity)
+        {
+            _scan = _start = _end;
+        }
+        for (var i = 0; i < length; i++)
+            _ring[(_end + i) & Mask] = chunk[i];
+        _end += length;
+    }
 
+    /// <summary>Drains the next complete frame from the buffer, if one has fully arrived. Returns
+    /// false otherwise - the caller just feeds more bytes and calls again. The hot path
+    /// (SessionController's read loop) uses Append+TryRead directly; the iterator-based
+    /// <see cref="Feed"/> wraps exactly these two.</summary>
+    public bool TryRead(out HidFrame frame)
+    {
         while (true)
         {
-            var packetIdx = IndexOf(_buffer, StartMarker, 0);
-            var controlIdx = IndexOf(_buffer, ControlMarker, 0);
-            var isControl = controlIdx >= 0 && (packetIdx < 0 || controlIdx < packetIdx);
-            var startIdx = isControl ? controlIdx : packetIdx;
-            if (startIdx < 0)
+            // Scan for the earliest of the two markers. Each candidate is tested exactly once per
+            // its lifetime: a full mismatch advances _scan past it, and the loop below only ever
+            // resumes at the last _scan (or further right), so a mismatched byte is never retested.
+            var found = -1L;
+            var controlAtFound = false;
+            var p = _scan;
+            while (p + MarkerLength <= _end)
             {
-                // Keep only a start-marker's worth of tail in case it's split across chunks.
-                if (_buffer.Count > StartMarker.Length)
-                    _buffer.RemoveRange(0, _buffer.Count - StartMarker.Length);
-                yield break;
+                var isFf = true;
+                var isFe = true;
+                for (var i = 0; i < MarkerLength; i++)
+                {
+                    var b = _ring[(p + i) & Mask];
+                    isFf &= b == 0xFF;
+                    isFe &= b == 0xFE;
+                }
+                if (isFf || isFe)
+                {
+                    found = p;
+                    controlAtFound = isFe;
+                    break;
+                }
+                p++;
             }
 
-            var payloadStart = startIdx + StartMarker.Length;
-            if (isControl)
+            if (found < 0)
             {
-                if (_buffer.Count < payloadStart + 2)
-                {
-                    _buffer.RemoveRange(0, startIdx);
-                    yield break;
-                }
-                var frameLength = _buffer[payloadStart] | (_buffer[payloadStart + 1] << 8);
-                if (frameLength < 1 || frameLength > 1 + SolarNX.Session.ControlWire.MaxPayload)
-                {
-                    _buffer.RemoveRange(0, payloadStart); // not a real frame - resync after this marker
-                    continue;
-                }
-                if (_buffer.Count < payloadStart + 2 + frameLength)
-                {
-                    _buffer.RemoveRange(0, startIdx);
-                    yield break;
-                }
-                var type = (SolarNX.Session.ControlWire.ClientMessage)_buffer[payloadStart + 2];
-                var body = _buffer.GetRange(payloadStart + 3, frameLength - 1).ToArray();
-                _buffer.RemoveRange(0, payloadStart + 2 + frameLength);
-                yield return new HidFrame(null, type, body);
+                // Nothing matched anywhere: only bytes that can still turn out to be a split
+                // marker (the ones from _end-7 on) are worth keeping - everything before _scan is
+                // discarded. Same effect as the old parser's "keep a marker's worth of tail".
+                _scan = Math.Max(_scan, _end - (MarkerLength - 1));
+                _start = _scan;
+                frame = default;
+                return false;
+            }
+
+            // A marker (complete or not): everything before it is garbage the old parser also
+            // discarded when it waited for a frame (`RemoveRange(0, startIdx)`).
+            _scan = found;
+            _start = found;
+
+            if (!controlAtFound)
+            {
+                if (_end - found < MarkerLength + HidPacket.PayloadSize) { frame = default; return false; }
+                // One contiguous memcpy into the staging buffer - a packet may straddle the ring
+                // wrap, and HidPacket.Parse wants a contiguous span. This copy is the only byte
+                // movement on the packet path.
+                for (var i = 0; i < HidPacket.PayloadSize; i++)
+                    _stage[i] = _ring[(found + MarkerLength + i) & Mask];
+                _scan = _start = found + MarkerLength + HidPacket.PayloadSize;
+                frame = new HidFrame(HidPacket.Parse(_stage), default, null);
+                return true;
+            }
+
+            var payloadStart = found + MarkerLength;
+            if (_end - found < MarkerLength + 2) { frame = default; return false; }
+            var frameLength = _ring[payloadStart & Mask] | (_ring[(payloadStart + 1) & Mask] << 8);
+            if (frameLength < 1 || frameLength > 1 + SolarNX.Session.ControlWire.MaxPayload)
+            {
+                // Not a real frame - resync after this marker, exactly like the old parser's
+                // RemoveRange(0, payloadStart): the marker itself is consumed, and candidates
+                // starting inside it are never retested (8x0xFF cannot begin inside 8x0xFE).
+                _scan = _start = payloadStart;
                 continue;
             }
-
-            if (_buffer.Count < payloadStart + HidPacket.PayloadSize)
-            {
-                _buffer.RemoveRange(0, startIdx);
-                yield break;
-            }
-
-            var payload = _buffer.GetRange(payloadStart, HidPacket.PayloadSize).ToArray();
-            _buffer.RemoveRange(0, payloadStart + HidPacket.PayloadSize);
-            yield return new HidFrame(HidPacket.Parse(payload), default, null);
+            if (_end - found < MarkerLength + 2 + frameLength) { frame = default; return false; }
+            var body = new byte[frameLength - 1];
+            for (var i = 0; i < body.Length; i++)
+                body[i] = _ring[(payloadStart + 3 + i) & Mask];
+            var type = (SolarNX.Session.ControlWire.ClientMessage)_ring[(payloadStart + 2) & Mask];
+            _scan = _start = payloadStart + 2 + frameLength;
+            frame = new HidFrame(null, type, body);
+            return true;
         }
     }
 
-    private static int IndexOf(List<byte> haystack, byte[] needle, int from)
+    // The original public shape, kept for compatibility: takes a plain array/length (iterator
+    // methods cannot use ref struct types like Span<T>, the reason the old signature was chosen)
+    // and yields every frame the chunk completes. This iterator allocates once per call, so the
+    // hot path should prefer Append + TryRead - the semantics are shared with that pair either way.
+    public IEnumerable<HidFrame> Feed(byte[] chunk, int length)
     {
-        for (var i = from; i <= haystack.Count - needle.Length; i++)
-        {
-            var match = true;
-            for (var j = 0; j < needle.Length; j++)
-            {
-                if (haystack[i + j] != needle[j]) { match = false; break; }
-            }
-            if (match) return i;
-        }
-        return -1;
+        Append(chunk, length);
+        while (TryRead(out var frame)) yield return frame;
     }
 }

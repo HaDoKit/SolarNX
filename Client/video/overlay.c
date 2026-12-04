@@ -11,6 +11,7 @@
 #include "../common/logger/logger.h"
 #include "../control/control.h"
 #include "../input/input.h"
+#include "../menu/fonts.h"
 #include "../settings/settings.h"
 #include "video.h"
 #include "reassembly.h"
@@ -33,10 +34,10 @@ static uint32_t s_lastRumbleMessages = 0;
 static int s_lineCount = 0;
 
 // Debug menu.
-enum { ITEM_STATS, ITEM_BITRATE, ITEM_ADAPTIVE, ITEM_CODEC, ITEM_RESOLUTION, ITEM_FPS, ITEM_ADAPTIVE_PRESET, ITEM_PRESET, ITEM_TUNE, ITEM_PRIORITY, ITEM_COUNT };
+enum { ITEM_STATS, ITEM_BITRATE, ITEM_ADAPTIVE, ITEM_CODEC, ITEM_RESOLUTION, ITEM_FPS, ITEM_PRESET, ITEM_TUNE, ITEM_PRIORITY, ITEM_COUNT };
 // The PC setting behind each item (ITEM_STATS is this side's own).
 static const uint8_t kItemSetting[ITEM_COUNT] = {0, DebugSetting_BitrateKbps, DebugSetting_AdaptiveBitrate, DebugSetting_Codec,
-    DebugSetting_Resolution, DebugSetting_Fps, DebugSetting_AdaptivePreset, DebugSetting_NvencPreset, DebugSetting_NvencTune, DebugSetting_TrafficPriority};
+    DebugSetting_Resolution, DebugSetting_Fps, DebugSetting_NvencPreset, DebugSetting_NvencTune, DebugSetting_TrafficPriority};
 static int s_selected = 0;
 static bool s_wasOpen = false;
 // A change waits this long for the next one before going to the PC: each one restarts the encoder.
@@ -60,16 +61,30 @@ static bool ensureFont(SDL_Renderer *renderer)
     overlayExit();
 
     TTF_Init();
-    if (R_FAILED(plInitialize(PlServiceType_User)))
+    // Embedded-only mode (testing build, see menu/fonts.c): no pl service at all - on the
+    // firmware-less emulator plInitialize dies inside the emulator before ever returning.
+    // s_plOpen stays false, so overlayExit() keeps skipping the matching plExit.
+    if (!menuFontsEmbeddedOnly())
     {
-        logWrite("overlay", "plInitialize failed - no debug overlay");
+        if (R_FAILED(plInitialize(PlServiceType_User)))
+        {
+            logWrite("overlay", "plInitialize failed - no debug overlay");
+            s_fontFailed = true;
+            return false;
+        }
+        s_plOpen = true;
+    }
+    // menuFontDataLoad picks shared fonts, or the bundled fallback when the testing-build marker
+    // (see menu/fonts.c) is around or the shared fonts come up short - on the firmware-less
+    // emulator a direct pl call would kill the app outright.
+    PlFontData fontData, fontExtData;
+    if (!menuFontDataLoad(&fontData, &fontExtData))
+    {
+        logWrite("overlay", "no font data available - no debug overlay");
         s_fontFailed = true;
+        overlayExit();
         return false;
     }
-    s_plOpen = true;
-    PlFontData fontData, fontExtData;
-    plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
-    plGetSharedFontByType(&fontExtData, PlSharedFontType_NintendoExt);
     s_font = FC_CreateFont();
     if (s_font == NULL || !FC_LoadFont_RW(s_font, renderer,
             SDL_RWFromMem((void *)fontData.address, fontData.size),
@@ -208,7 +223,6 @@ static int32_t currentValue(int item, const ControlDebugInfo *info)
     case ITEM_CODEC:      return info->codecSetting;
     case ITEM_RESOLUTION: return info->resolution;
     case ITEM_FPS:        return info->fps;
-    case ITEM_ADAPTIVE_PRESET: return (info->flags & DEBUG_INFO_ADAPTIVE_PRESET) != 0;
     case ITEM_PRESET:     return info->preset;
     case ITEM_TUNE:       return info->tune;
     case ITEM_PRIORITY:   return (info->flags & DEBUG_INFO_PRIORITY) != 0;
@@ -241,10 +255,6 @@ static void change(int item, int direction, const ControlDebugInfo *info)
     case ITEM_ADAPTIVE:
     case ITEM_CODEC:
     case ITEM_PRIORITY:
-        value = !value;
-        break;
-    case ITEM_ADAPTIVE_PRESET:
-        if (!(info->flags & DEBUG_INFO_NVENC)) return;
         value = !value;
         break;
     case ITEM_RESOLUTION:
@@ -298,7 +308,6 @@ static void valueText(int item, const ControlDebugInfo *info, char *out, size_t 
     case ITEM_STATS:
     case ITEM_ADAPTIVE:
     case ITEM_PRIORITY:
-    case ITEM_ADAPTIVE_PRESET:
         snprintf(out, size, "%s", tr(v ? Str_On : Str_Off));
         break;
     case ITEM_BITRATE:
@@ -337,7 +346,7 @@ static void valueText(int item, const ControlDebugInfo *info, char *out, size_t 
 static void drawMenu(SDL_Renderer *renderer, float s, const ControlDebugInfo *info)
 {
     static const StrId labels[ITEM_COUNT] = {Str_DbgShowStats, Str_DbgBitrateItem, Str_DbgAdaptive, Str_DbgCodec,
-        Str_DbgResolution, Str_DbgFps, Str_DbgAdaptivePreset, Str_DbgPreset, Str_DbgTune, Str_DbgPriority};
+        Str_DbgResolution, Str_DbgFps, Str_DbgPreset, Str_DbgTune, Str_DbgPriority};
     float x = 380 * s, y = 150 * s, lineH = 34 * s;
     box(renderer, (int)(x - 24 * s), (int)(y - 20 * s), (int)(560 * s), (int)(lineH * (ITEM_COUNT + 3) + 30 * s));
     text(renderer, x, y, 0.75f * s, kWhite, tr(Str_DbgMenuTitle));

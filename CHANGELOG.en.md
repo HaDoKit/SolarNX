@@ -6,6 +6,101 @@ Versions follow [Semantic Versioning](https://semver.org/). While the project is
 (`0.x.y-alpha`), settings, the library and the protocol are not guaranteed to be compatible between
 versions: install the same version on the PC and on the Switch.
 
+## [0.2.15-alpha] — 2026-12-04
+
+- Fixed: crackle during gameplay. The Switch client's audout-queue "drift" controller treated a
+  completely full 4-slot queue (80 ms buffer) as overflow and dropped one whole frame every 500 ms -
+  about 4% of the audio - which was audible as constant crackle. The controller was removed; genuine
+  overflow is already covered by the bounded 25 ms submit wait and the backlog counter.
+- Improved: Opus audio bitrate raised from 128 to 160 kbps - comfortably transparent for game audio
+  and still only about 2% of the video stream.
+- Fixed: enabling AudioDebugRecordToFile no longer disables audio streaming (it used to skip
+  encoding/sending entirely); the diagnostic WAV is now written alongside the real stream.
+- Improved: the audio sender prebuffers 60 ms and waits up to 10 ms for a complete 20 ms frame, so a
+  frame is never half-filled with silence in the middle (those seams are heard as crackle on real
+  hardware); the capture buffer level is now logged.
+
+## [0.2.14-alpha] — 2026-12-04
+
+- Added: automatic Switch updates. While the app is running the PC stages the new NRO over the
+  management channel (port 19004); once the app is closed the PC applies it over FTP with a rename
+  chain and rollback, and it takes effect on the next launch. A periodic 60-second check applies a
+  staged update automatically.
+- Fixed: the PC no longer re-pushes an already staged update every 60 seconds while it is waiting for
+  that update to be applied.
+
+## [0.2.13-alpha] — 2026-12-04
+
+- Changed: updates are staged safely only - the app writes SolarNX-Switch.nro.new, verifies its
+  SHA-256 and answers a RESTART request with "not supported". Self-restart/chainloading was removed
+  because it could reboot the console.
+
+## [0.2.7-alpha] — 2026-12-04
+
+- Added: LOGTAIL over the management channel, backed by a 16 KB in-memory ring buffer (the SD log
+  file is held open for writing and cannot be read directly).
+
+## [0.2.6-alpha] — 2026-12-04
+
+- Fixed: the Switch app no longer loses its connection to the PC while the selection menu is open -
+  the PC used to reconnect about every 16 seconds, and in some cases the Switch app stopped
+  accepting connections until it was restarted.
+- Fixed: building the Switch app from source on Windows (PROTOCOL and VERSION files with Windows
+  line endings broke the build).
+- Fixed: reading session settings on the Switch can no longer hang forever if the PC drops the
+  connection halfway.
+- Improved: adaptive bitrate smooths the connection statistics and changes the bitrate in proportion
+  to the amount of loss (drops faster when there are problems, raises more cautiously).
+- Improved: in Wi-Fi mode the FEC redundancy (packet loss protection) adapts to the actual channel
+  loss: from 10% to 35% instead of a fixed 20%.
+- Improved: the NVIDIA encoder uses a more precise bitrate distribution (multipass quarter-res)
+  without a noticeable latency increase.
+- Improved: the PC log no longer slows down the video and audio threads (file writing moved to the
+  background) and honestly says who closed the connection - the PC by timeout or the Switch.
+- Test builds: `make -C Client EMBEDDED_FONTS=1 TEST_AUTOPIICK=1` - builds the client with the
+  embedded font and target auto-selection for testing in an emulator without flashing the console.
+- Improved: input from the PC is applied in one update per packet instead of 22 separate ones -
+  less load and no torn in-between states of buttons and sticks.
+- Fixed: more precise sticks (full range, correct rounding) and a symmetric center on the
+  DualShock 4.
+- Fixed: the touchscreen no longer gets stuck after a game ends or the window changes, and
+  handling it no longer delays the rest of the input.
+- Fixed: the gyroscope no longer drops to zeros between samples; the gyroscope and rumble work on
+  single Joy-Cons (including SL/SR as L/R).
+- Fixed: rumble is initialized independently for each controller type - one failing type no longer
+  turns it off for all of them.
+- Fixed: the "hold − to return to the menu" gesture no longer triggers falsely in multiplayer, and
+  "− + +" no longer turns into the Steam button after "−" has already gone to the game.
+- Fixed: the PC now sends a continuous audio stream even during silence - the Switch app no longer
+  reopens the audio on every quiet moment, and adaptive bitrate no longer mistakes silence for
+  connection problems.
+- Reliability: the app no longer closes silently on an unexpected error - a failure always ends up
+  in the log, and settings and the Switch pairing are saved atomically and are not lost if a write
+  fails.
+- The app starts even without the ViGEmBus driver - instead of crashing, Settings shows a hint to
+  install the driver.
+- If a game or Steam fails to start (not installed, the window never appeared), streaming ends with
+  a clear reason and the Switch returns to the menu instead of staying on a black screen.
+- If shadPS4 hangs or closes, SolarNX ends the session itself instead of an endless black screen.
+- Audio: latency no longer grows in long sessions - the playback queue is bounded, loss concealment
+  is no longer than 60 ms, there is clock drift compensation, and audio correctly survives an audio
+  stream restart and no longer jumps on duplicates and late packets.
+- Video: the picture recovers by itself if the decoder hangs; it correctly survives a resolution
+  change (dock/handheld) and comes back faster after frame loss; less memory use.
+- Log: on session start and stop a single clear summary line is written, and there is less service
+  spam in the log.
+- PC control: the Switch app now has a service channel (port 19004) - the PC can
+  request the version and statistics (fps, audio loss and concealment, drift), fetch the latest
+  log lines and restart the app.
+- Auto-update: if a new Switch app version is next to SolarNX, the PC uploads it to the
+  console itself, verifies the checksum, and the app restarts on the new version.
+  Enabled in "Settings" → "Updates"; there is an "Update Switch" item in the tray.
+- The Switch app now always writes a log to the SD card (`sdmc:/switch/SolarNX/orbitnx.log`) -
+  this helps troubleshoot problems without connecting to a PC.
+- Audio: short dropouts on real hardware are fixed - the playback queue no longer
+  drops frames at the slightest delay, the synthetic insertion is removed, and loss smoothing
+  is up to 200 ms.
+
 ## [0.2.5-alpha] - 2026-11-03
 
 - Rumble: the game's rumble reaches the Joy-Cons or the Pro Controller. Turn it off on the PC in

@@ -35,6 +35,11 @@ internal sealed class GuideButtonChord
     {
         if (minus && plus)
         {
+            // A lone button that was already delivered as itself (LonePress) must not retroactively
+            // turn into Guide when its partner shows up late - the game has already seen that
+            // press. Keep passing both through as themselves until they are released, then the
+            // next genuine near-simultaneous press can form a chord again.
+            if (_state == State.LonePress) return new Output(true, true, false);
             _state = State.Chord;
             return new Output(false, false, true);
         }
@@ -61,6 +66,18 @@ internal sealed class GuideButtonChord
                 return new Output(false, false, false);
 
             case State.Pending:
+                if (minus != _pendingIsMinus)
+                {
+                    // The button we were waiting on was released and the other one pressed
+                    // instead. Deliver the first as a one-packet tap (it was a real, if brief,
+                    // press) and start a fresh window for the new button - never keep stale
+                    // pending state across a swap, or a later release would replay the wrong
+                    // button as the tap.
+                    var tap = new Output(_pendingIsMinus, !_pendingIsMinus, false);
+                    _pendingIsMinus = minus;
+                    _pendingSinceMs = Environment.TickCount64;
+                    return tap;
+                }
                 if (Environment.TickCount64 - _pendingSinceMs < ChordWindowMs) return new Output(false, false, false);
                 _state = State.LonePress;
                 return new Output(minus, plus, false);

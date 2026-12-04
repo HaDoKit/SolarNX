@@ -33,6 +33,17 @@ public sealed class SessionController : ISessionController
     // next attempt for that long.
     private static readonly TimeSpan PreSessionIdleTimeout = TimeSpan.FromSeconds(15);
 
+    // Total time the liveness hook may keep a silent pre-session connection open, across all of its
+    // 15s extensions (see ReadLoopAsync). The SessionConfig was written to the socket right at
+    // connect, so the longer such a connection is held the staler the bitrate/fps values the Switch
+    // eventually starts its session with: a config change made while the Switch sits in its menu
+    // would never reach it - the held connection delivers the values from connect time. Once this
+    // budget is spent the held connection is given up instead; the ordinary reconnect loop dials
+    // again a second later and writes a fresh SessionConfig (see RunLoopAsync's opening write).
+    // Only the pre-session path counts: the hook is consulted strictly before the first HID packet,
+    // and a silent MID-session connection dies on HidIdleTimeout long before this budget matters.
+    private static readonly TimeSpan MaxPreSessionHold = TimeSpan.FromMinutes(5);
+
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
     private TcpClient? _currentClient;
@@ -45,6 +56,11 @@ public sealed class SessionController : ISessionController
     private volatile PeerVersion? _sessionPeer;
     private bool _loggedBlocked;
 
+    // Liveness hook (optional, wired by AppOrchestrator): answers "is the Switch app definitely
+    // still alive?", backed by the library channel's LastContactUtc. Only consulted on the
+    // pre-session idle timeout, before any HID packet has been parsed - see ReadLoopAsync.
+    private readonly Func<bool>? _clientAliveOverride;
+
     public event Action<HidPacket>? SessionStarted;
     public event Action? SessionStopped;
     public event Action<HidPacket>? PacketReceived;
@@ -52,10 +68,17 @@ public sealed class SessionController : ISessionController
 
     public PeerVersion? SessionPeer => _sessionPeer;
 
-    public SessionController(Config config, SwitchCompatibility compatibility)
+    // Wi-Fi keeps the 0.2.4 behaviour: every session end closes the game.
+    public bool LastStopWasDropout => false;
+
+    /// <param name="clientAliveOverride">Optional: true when some other channel proves the Switch
+    /// app is alive right now (the library channel's last successful exchange). Lets the pre-session
+    /// idle timeout hold the connection open instead of closing it - see ReadLoopAsync.</param>
+    public SessionController(Config config, SwitchCompatibility compatibility, Func<bool>? clientAliveOverride = null)
     {
         _config = config;
         _compatibility = compatibility;
+        _clientAliveOverride = clientAliveOverride;
     }
 
     public bool SendControl(ControlWire.HostMessage type, ReadOnlySpan<byte> payload)
@@ -176,6 +199,7 @@ public sealed class SessionController : ISessionController
             // Only treat this as a genuine session once at least one real HID packet has actually
             // been parsed off the wire - see ReadLoopAsync's sawFirstPacket callback below.
             var sessionStarted = false;
+            var closedByHost = false;
             var controlQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(256) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
             var writer = Task.Run(() => WriteControlLoopAsync(client, controlQueue.Reader, ct));
             _controlQueue = controlQueue;
@@ -186,8 +210,13 @@ public sealed class SessionController : ISessionController
                     sessionStarted = true;
                     Logger.Log("SessionController", "first HID packet received - session started");
                     SessionStarted?.Invoke(firstPacket);
-                });
-                Logger.Log("SessionController", "HID stream ended (remote closed)");
+                }, () => closedByHost = true);
+                // "(remote closed)" is now the honest end reason for this branch: ReadLoopAsync only
+                // reaches here via a 0-byte read (the Switch closed the connection) or host-side
+                // cancellation. Its own idle-timeout gives-up are reported through onClosedByHost and
+                // logged there, where the timeout duration and the pre-/mid-session distinction are
+                // actually known.
+                if (!closedByHost) Logger.Log("SessionController", "HID stream ended (remote closed)");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -231,7 +260,7 @@ public sealed class SessionController : ISessionController
         AudioChannels = (uint)config.AudioChannels,
     };
 
-    private async Task ReadLoopAsync(TcpClient client, CancellationToken ct, Action<HidPacket> onFirstPacket)
+    private async Task ReadLoopAsync(TcpClient client, CancellationToken ct, Action<HidPacket> onFirstPacket, Action onClosedByHost)
     {
         var stream = client.GetStream();
         var buffer = new byte[4096];
@@ -243,44 +272,105 @@ public sealed class SessionController : ISessionController
         // (its AppTarget picks the app to launch) and gets applied as gamepad input.
         var frameReader = new HidFrameReader();
 
-        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        while (!ct.IsCancellationRequested)
+        // Re-armed (CancelAfter) before every read - an idle timeout, not a total one. CancelAfter is
+        // one-shot though: once fired, re-arming a spent source does nothing. It's only ever replaced
+        // on the pre-session hold-open path below (a started session's read loop always ENDS on a
+        // timeout), and that path runs at most once per idle window, never per read - so this stays
+        // allocation-free on the hot ~120Hz path.
+        var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var loggedHold = false;
+        var holdUsed = TimeSpan.Zero; // total silent pre-session time since connect - see MaxPreSessionHold
+        try
         {
-            var idleTimeout = firedStart ? HidIdleTimeout : PreSessionIdleTimeout;
-            readCts.CancelAfter(idleTimeout); // re-armed before every read - an idle timeout, not a total one
-            int read;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                read = await stream.ReadAsync(buffer, readCts.Token);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                Logger.Log("SessionController", $"no HID data for {idleTimeout.TotalSeconds:0}s - treating client as gone");
-                break;
-            }
-            if (read == 0) break; // remote closed
-
-            foreach (var frame in frameReader.Feed(buffer, read))
-            {
-                if (frame.Packet is not { } packet)
+                var idleTimeout = firedStart ? HidIdleTimeout : PreSessionIdleTimeout;
+                readCts.CancelAfter(idleTimeout); // re-armed before every read - an idle timeout, not a total one
+                int read;
+                try
                 {
-                    if (frame.Message == ControlWire.ClientMessage.Hello && frame.Payload!.Length >= PeerVersion.WireSize)
+                    read = await stream.ReadAsync(buffer, readCts.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Why this hook exists: while the Switch sits in SolarNX's own menu, the client
+                    // deliberately does not accept on the HID port (it has nothing to send yet), yet
+                    // an accepted connection that stays silent used to hit the pre-session idle
+                    // timeout and be closed, then dialled again - a connect/close loop every ~16s
+                    // that only ended when the player finally picked something. The library channel
+                    // (LibraryPusher, one exchange every 5s while armed) already proves the Switch's
+                    // app is alive, so a fresh LastContactUtc means "still in the menu" rather than
+                    // "gone": hold the connection open instead of cycling it. Once the first HID
+                    // packet arrives, the hook no longer applies - the much shorter HidIdleTimeout is
+                    // the real "Switch went away" signal.
+                    if (!firedStart && _clientAliveOverride is { } clientAlive && clientAlive())
                     {
-                        var peer = PeerVersion.Read(frame.Payload);
-                        _sessionPeer = peer;
-                        _compatibility.Report(peer);
-                        Logger.Log("SessionController", $"the Switch says hello: SolarNX {peer}");
+                        // This just-expired silent window is part of the hold budget: every silent
+                        // pre-session second ages the SessionConfig that was written at connect.
+                        holdUsed += idleTimeout;
+                        // Budget spent - stop extending and give the connection up: the ordinary
+                        // reconnect loop dials again right away, and the fresh connection re-sends
+                        // a current SessionConfig (see MaxPreSessionHold). Reported as closed by
+                        // the host, not "(remote closed)" - this side is the one giving up.
+                        if (holdUsed >= MaxPreSessionHold)
+                        {
+                            Logger.Log("SessionController", $"HID pre-session hold exceeded {MaxPreSessionHold.TotalMinutes:0}m - reconnecting for fresh SessionConfig");
+                            onClosedByHost();
+                            break;
+                        }
+                        // One line per hold (per connection), not per idle window - a long menu
+                        // visit would otherwise re-log this every 15s.
+                        if (!loggedHold)
+                        {
+                            Logger.Log("SessionController", "HID pre-session idle held open: client alive via library channel");
+                            loggedHold = true;
+                        }
+                        readCts.Dispose();
+                        readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        continue;
                     }
-                    ControlReceived?.Invoke(frame.Message, frame.Payload!);
-                    continue;
+                    // Honest bookkeeping for the end reason: this side is the one giving up here (the
+                    // idle timer), not the Switch. The caller's "(remote closed)" line is reserved
+                    // for a genuine 0-byte read.
+                    Logger.Log("SessionController", firedStart
+                        ? $"HID closed by host: no data for {idleTimeout.TotalSeconds:0}s (Switch stopped sending mid-session - asleep or off Wi-Fi)"
+                        : $"HID closed by host: no data for {idleTimeout.TotalSeconds:0}s (Switch may be sitting in menu)");
+                    onClosedByHost();
+                    break;
                 }
-                if (!firedStart)
+                if (read == 0) break; // remote closed
+
+                // Append + TryRead (the ring-buffer reader's hot-path pair): feeding a chunk and
+                // draining complete frames allocates nothing per packet, unlike the old
+                // IEnumerable.Feed path which copied every byte into a List and re-scanned the whole
+                // buffer per chunk. Same frames, same order, same resync semantics.
+                frameReader.Append(buffer, read);
+                while (frameReader.TryRead(out var frame))
                 {
-                    firedStart = true;
-                    onFirstPacket(packet);
+                    if (frame.Packet is not { } packet)
+                    {
+                        if (frame.Message == ControlWire.ClientMessage.Hello && frame.Payload!.Length >= PeerVersion.WireSize)
+                        {
+                            var peer = PeerVersion.Read(frame.Payload);
+                            _sessionPeer = peer;
+                            _compatibility.Report(peer);
+                            Logger.Log("SessionController", $"the Switch says hello: SolarNX {peer}");
+                        }
+                        ControlReceived?.Invoke(frame.Message, frame.Payload!);
+                        continue;
+                    }
+                    if (!firedStart)
+                    {
+                        firedStart = true;
+                        onFirstPacket(packet);
+                    }
+                    PacketReceived?.Invoke(packet);
                 }
-                PacketReceived?.Invoke(packet);
             }
+        }
+        finally
+        {
+            readCts.Dispose();
         }
     }
 

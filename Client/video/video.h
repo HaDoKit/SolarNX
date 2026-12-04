@@ -25,3 +25,7 @@ uint32_t videoGetReconnectCount(void);
 uint32_t videoGetMeasuredBitrateKbps(void);
 uint32_t videoGetLostFrameCount(void);       // frames the parity could not save (reassembly.h)
 uint32_t videoGetRecoveredPacketCount(void); // datagrams rebuilt from parity
+
+// Remote control STATS (control/remote.c): frames presented per second, averaged over the last
+// ~1s window. Returns 0 before any frame has been presented. Plain atomic counter, no locking.
+uint32_t videoGetFpsForRemote(void);

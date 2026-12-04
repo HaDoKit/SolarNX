@@ -9,10 +9,27 @@ endif
 TOPDIR ?= $(CURDIR)
 # Single source of truth for the version: ../VERSION (also read by SolarNX.csproj and installer.iss).
 # Set before switch_rules, which falls back to 1.0.0 when APP_VERSION is empty.
-APP_VERSION	:=	$(strip $(shell cat "$(TOPDIR)/../VERSION"))
+#
+# Both reads below go through tr -d '\r': on a Windows checkout these two files land on disk as CRLF
+# (no .gitattributes, so core.autocrlf decides) and cat used to carry the CR straight into the value -
+# -DSOLARNX_PROTOCOL_MINOR=1\r then poisoned every compile that used the macro (control.c's
+# supportsControl, which computes SOLARNX_PROTOCOL_MINOR >= 1, was the first to break the build).
+# Stripping the CR at the read keeps the value clean no matter what the checkout did to the line
+# endings, and $(strip) handles the rest.
+APP_VERSION	:=	$(strip $(shell tr -d '\r' < "$(TOPDIR)/../VERSION"))
 # Wire protocol "major.minor" (../PROTOCOL, also read by SolarNX.csproj and the release workflow) -
 # see control/control.h for what the two numbers mean.
-APP_PROTOCOL	:=	$(strip $(shell cat "$(TOPDIR)/../PROTOCOL"))
+APP_PROTOCOL	:=	$(strip $(shell tr -d '\r' < "$(TOPDIR)/../PROTOCOL"))
+# Fallbacks for a checkout without ../VERSION or ../PROTOCOL (or a PROTOCOL line without a dot,
+# which would leave PROTOCOL_MINOR empty below): an empty value used to reach the CFLAGS as
+# -DSOLARNX_VERSION= / -DSOLARNX_PROTOCOL_MINOR= and poison every compile that used the macro.
+# These defaults apply only when a read came up missing or empty - a real file still wins.
+ifeq ($(strip $(APP_VERSION)),)
+APP_VERSION	:=	0.0.0
+endif
+ifeq ($(strip $(APP_PROTOCOL)),)
+APP_PROTOCOL	:=	1.0
+endif
 PROTOCOL_MAJOR	:=	$(word 1,$(subst ., ,$(APP_PROTOCOL)))
 PROTOCOL_MINOR	:=	$(word 2,$(subst ., ,$(APP_PROTOCOL)))
 include $(DEVKITPRO)/libnx/switch_rules
@@ -66,6 +83,15 @@ else
 endif
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__
+
+# Testing-build auto-pick switch (consumed by main.c/menu.c): `make TEST_AUTOPICK=1` adds
+# -DSOLARNX_TEST_AUTOPICK=1 to every compile, which arms the app-selection menu to pick the Steam
+# tile by itself (the Ryubing emulator's guest input is unreliable - see menu.c's
+# runAppSelectMenu). Never set for a regular build - no production behaviour changes.
+TEST_AUTOPICK	?=
+ifneq ($(strip $(TEST_AUTOPICK)),)
+CFLAGS	+=	-DSOLARNX_TEST_AUTOPICK=1
+endif
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 
@@ -158,7 +184,41 @@ endif
 # up here) - see exheader.json's own comment for the caveats on the permission set.
 export APP_JSON := $(TOPDIR)/exheader.json
 
-.PHONY: $(BUILD) clean all debug
+# Testing-build font switch (consumed by menu/fonts.c): `make EMBEDDED_FONTS=1` drops a marker
+# file into romfs/fonts/, which makes the client never touch the OS shared-font service - the
+# Ryubing emulator without firmware dies with an unhandled exception on any pl font request, so its
+# test builds swap every UI font for the bundled romfs FallbackSans.ttf. The marker must never ship
+# in a regular build (real hardware would silently lose its good shared fonts too), so a plain
+# `make` deletes it again. Because the romfs image is packed into the .nro at link time, a mode
+# change between builds also removes the previous .nro to force a re-pack with the current marker
+# state (a stamp records the last build's mode - without it, switching modes would silently keep
+# the old marker inside the already-linked .nro).
+# The target itself is defined further down - make's default goal is the FIRST non-pattern target
+# in the file, so it must not end up ahead of `all`.
+EMBEDDED_FONTS	?=
+ROMFS_EMBEDDED_MARKER	:=	romfs/fonts/embedded-only
+EMBEDDED_MODE_STAMP	:=	$(BUILD)/embedded-fonts.mode
+LAST_EMBEDDED_MODE	:=	$(strip $(shell cat $(EMBEDDED_MODE_STAMP) 2>/dev/null))
+ifneq ($(strip $(EMBEDDED_FONTS)),$(LAST_EMBEDDED_MODE))
+EMBEDDED_MODE_CHANGED	:=	1
+else
+EMBEDDED_MODE_CHANGED	:=	0
+endif
+
+# And the same stamp for the auto-pick flag - but it is consumed at COMPILE time (the romfs
+# marker above is packed into the .nro at link time), and .d files record includes, not command
+# lines, so a flipped TEST_AUTOPICK would otherwise leave every object file silently stale. This
+# stamp ends up a prerequisite of every object (see the inner half), so rewriting it recompiles
+# everything with the current define state and the deleted .nro is packed again afterwards.
+AUTOPICK_MODE_STAMP	:=	$(BUILD)/autopick.mode
+LAST_AUTOPICK_MODE	:=	$(strip $(shell cat $(AUTOPICK_MODE_STAMP) 2>/dev/null))
+ifneq ($(strip $(TEST_AUTOPICK)),$(LAST_AUTOPICK_MODE))
+AUTOPICK_MODE_CHANGED	:=	1
+else
+AUTOPICK_MODE_CHANGED	:=	0
+endif
+
+.PHONY: $(BUILD) clean all debug embedded-fonts autopick-mode
 
 #---------------------------------------------------------------------------------
 all: $(BUILD)
@@ -166,7 +226,33 @@ all: $(BUILD)
 debug:
 	@$(MAKE) --no-print-directory DEBUG=1
 
-$(BUILD):
+# Runs on every build (phony) - the marker is dropped or removed before the recursive make packs
+# the romfs into the .nro, and a mode change forces the .nro to be re-packed (see the comment above).
+embedded-fonts:
+ifneq ($(strip $(EMBEDDED_FONTS)),)
+	@echo embedded-only font marker enabled
+	@echo '# marks a testing build: never touch the OS shared fonts (emulator without firmware crashes on the pl font service)' > $(ROMFS_EMBEDDED_MARKER)
+else
+	@rm -f $(ROMFS_EMBEDDED_MARKER)
+endif
+ifeq ($(EMBEDDED_MODE_CHANGED),1)
+	@rm -f SolarNX-Switch.nro SolarNX-Switch-debug.nro
+	@mkdir -p $(BUILD)
+	@printf '%s\n' '$(strip $(EMBEDDED_FONTS))' > $(EMBEDDED_MODE_STAMP)
+endif
+
+# Runs on every build (phony): guarantees the stamp file exists (a fresh tree reads "" either way,
+# same as the empty first line written here), and on a mode change rewrites it - the inner half's
+# object files are prerequisite on it and recompile, then the deleted .nro is packed again.
+autopick-mode:
+	@mkdir -p $(BUILD)
+	@[ -f $(AUTOPICK_MODE_STAMP) ] || printf '\n' > $(AUTOPICK_MODE_STAMP)
+ifeq ($(AUTOPICK_MODE_CHANGED),1)
+	@rm -f SolarNX-Switch.nro SolarNX-Switch-debug.nro
+	@printf '%s\n' '$(strip $(TEST_AUTOPICK))' > $(AUTOPICK_MODE_STAMP)
+endif
+
+$(BUILD): embedded-fonts autopick-mode
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -175,7 +261,8 @@ clean:
 	@echo clean ...
 	@rm -fr build build_debug \
 		SolarNX-Switch.nro SolarNX-Switch.nacp SolarNX-Switch.elf SolarNX-Switch.nso SolarNX-Switch.npdm SolarNX-Switch.nsp \
-		SolarNX-Switch-debug.nro SolarNX-Switch-debug.nacp SolarNX-Switch-debug.elf SolarNX-Switch-debug.nso SolarNX-Switch-debug.npdm SolarNX-Switch-debug.nsp
+		SolarNX-Switch-debug.nro SolarNX-Switch-debug.nacp SolarNX-Switch-debug.elf SolarNX-Switch-debug.nso SolarNX-Switch-debug.npdm SolarNX-Switch-debug.nsp \
+		$(ROMFS_EMBEDDED_MARKER)
 
 #---------------------------------------------------------------------------------
 else
@@ -201,6 +288,12 @@ endif
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
+
+# Testing-build auto-pick (TEST_AUTOPICK=1 / -DSOLARNX_TEST_AUTOPICK): recompile every object
+# whenever the mode stamp is newer - nothing else tracks a changed -D define (.d files record
+# includes, not command lines). autopick-mode above keeps the stamp existing at all times, so a
+# build whose mode hasn't changed pays nothing here.
+$(OFILES)	: $(TOPDIR)/$(BUILD)/autopick.mode
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

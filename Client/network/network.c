@@ -52,30 +52,49 @@ static Mutex s_sessionConfigMutex;
 static SolarNxSessionConfig s_sessionConfig;
 static bool s_sessionConfigReady = false;
 
-static bool sendAll(int sock, const void *data, size_t len)
+// Sends exactly len bytes without ever entering a blocking send(): on the Ryubing emulator
+// blocking socket operations hang (its own log warns "Blocking socket operations are not yet
+// working properly"), and SO_SNDTIMEO is not honored there either - the old blocking send() could
+// sit inside the syscall forever and take the HID thread with it (confirmed live: the first HID
+// send after the SessionConfig read never returned on that emulator). Same shape as
+// readSessionConfigPoll(): poll() for writability in 50ms slices, send(MSG_DONTWAIT) to move the
+// bytes. The 3s budget is the one SO_SNDTIMEO used to give this path - once it runs out (or on any
+// real error) the caller's existing "send failed" path takes over and reconnects instead of
+// hanging.
+static bool sendAllPoll(int sock, const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
     size_t sent = 0;
+    uint64_t deadline = armTicksToNs(armGetSystemTick()) + 3000000000ULL; // 3s, as the old SO_SNDTIMEO
     while (sent < len)
     {
-        ssize_t n = send(sock, p + sent, len - sent, 0);
-        if (n <= 0)
+        uint64_t now = armTicksToNs(armGetSystemTick());
+        if (now >= deadline)
+        {
+            errno = EAGAIN; // a budget timeout, the same contract readSessionConfigPoll() uses
             return false;
-        sent += (size_t)n;
-    }
-    return true;
-}
+        }
+        // Poll in at most 50ms slices, so the deadline is enforced by our own clock check above,
+        // not by any single long syscall that an emulator might mishandle.
+        uint64_t remaining = deadline - now;
+        if (remaining > 50000000ULL)
+            remaining = 50000000ULL;
+        int waitMs = (int)((remaining + 999999ULL) / 1000000ULL);
 
-static bool recvAll(int sock, void *data, size_t len)
-{
-    uint8_t *p = (uint8_t *)data;
-    size_t received = 0;
-    while (received < len)
-    {
-        ssize_t n = recv(sock, p + received, len - received, 0);
-        if (n <= 0)
-            return false;
-        received += (size_t)n;
+        struct pollfd pfd = {.fd = sock, .events = POLLOUT};
+        if (poll(&pfd, 1, waitMs) <= 0)
+            continue; // not writable yet (or poll failed) - the deadline check above ends this
+
+        ssize_t n = send(sock, p + sent, len - sent, MSG_DONTWAIT);
+        if (n < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue; // the send buffer filled between poll and send - keep polling
+            return false; // peer gone / hard error - the caller reconnects
+        }
+        if (n == 0)
+            return false; // no progress; a live send() never returns 0 for len > 0
+        sent += (size_t)n;
     }
     return true;
 }
@@ -91,7 +110,12 @@ bool networkInit(void)
     // consistent with transient bsd:u session pressure from overlapping blocking calls across
     // threads, not just the static socket count - raised well past the known persistent-socket
     // count to leave headroom for that concurrency, not just the minimum that fits today.
-    cfg.num_bsd_sessions = 12;
+    //
+    // 16 now (was 12): the remote-control listener (control/remote.c, TCP 19004) is one more listen
+    // socket plus, while the PC is attached, one accepted client - its own thread, same shape as
+    // HID/library. Still headroom, not a tight count: HID listen+client, library listen+client,
+    // remote listen+client, video UDP, audio UDP, and DEBUG's nxlink socket.
+    cfg.num_bsd_sessions = 16;
 
     // libnx's default UDP receive buffer is 0xA500 (~42KB, ~32 of the host's 1316-byte datagrams).
     // The host sends an H.264 keyframe every ~0.5s (VideoEncoder.cs's -g) and at this bitrate a
@@ -111,24 +135,39 @@ bool networkInit(void)
     mutexInit(&s_sessionConfigMutex);
     s_internet = settingsGetConnectionMode() == SettingsConnection_Internet;
 
-    s_listenSock = socket(AF_INET, SOCK_STREAM, 0);
-    if (s_listenSock < 0)
-        return false;
+    // Internet mode: no HID TCP listener at all - the same call libraryStart() makes about its
+    // own listener (library/library.c). The HID thread never runs this module's accept loop in
+    // Internet mode (networkAcceptHid below routes to transport.c before ever looking at
+    // s_listenSock), so a listener here would only serve to complete the PC's connects into the
+    // kernel backlog and leave them hanging until the host gives up - the source of a connect/
+    // reconnect loop on the PC side. Gating accept() on transportGetStatus() instead would be
+    // dead code: nothing ever calls accept() on this socket in Internet mode, for as long as the
+    // process lives - the mode is read once at startup and never changes, so there is no
+    // "session ended, listener comes back" moment to re-create it for either; re-creating it
+    // after a transport session would just re-open the hang window above. Without the listener a
+    // mismatched PC dial (a PC still set to Wi-Fi mode while the Switch is in Internet mode)
+    // gets a clean RST and fails fast on its own side, instead of a silent black hole.
+    if (!s_internet)
+    {
+        s_listenSock = socket(AF_INET, SOCK_STREAM, 0);
+        if (s_listenSock < 0)
+            return false;
 
-    int reuse = 1;
-    setsockopt(s_listenSock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        int reuse = 1;
+        setsockopt(s_listenSock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(SOLARNX_HID_PORT);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(SOLARNX_HID_PORT);
 
-    if (bind(s_listenSock, (struct sockaddr *)&addr, sizeof(addr)) != 0)
-        return false;
+        if (bind(s_listenSock, (struct sockaddr *)&addr, sizeof(addr)) != 0)
+            return false;
 
-    if (listen(s_listenSock, 1) != 0)
-        return false;
+        if (listen(s_listenSock, 1) != 0)
+            return false;
+    }
 
     return true;
 }
@@ -153,8 +192,63 @@ void networkSetSessionConfig(const SolarNxSessionConfig *config)
     mutexUnlock(&s_sessionConfigMutex);
 }
 
+// Reads the 28-byte SessionConfig off a freshly accepted socket without ever making a blocking
+// syscall: on the Ryubing emulator (Ryujinx 1.4.0) blocking socket operations hang - its own log
+// warns "Blocking socket operations are not yet working properly. Expect network errors." - and
+// the old blocking recvAll() here could sit inside recv() until the config arrived, so no HID
+// packet ever went out on that emulator at all. Same shape as networkWaitForHost(): poll() for
+// readability (proven working there), recv(MSG_DONTWAIT) to drain. The budget is the same 5s the
+// old SO_RCVTIMEO gave this read - the host writes the config immediately after connecting
+// (SessionController.cs), so a longer silence is not a session.
+static bool readSessionConfigPoll(int sock, SolarNxSessionConfig *out)
+{
+    uint8_t *p = (uint8_t *)out;
+    size_t received = 0;
+    uint64_t deadline = armTicksToNs(armGetSystemTick()) + 5000000000ULL; // 5s, as before
+    while (received < sizeof(SolarNxSessionConfig))
+    {
+        uint64_t now = armTicksToNs(armGetSystemTick());
+        if (now >= deadline)
+        {
+            errno = EAGAIN; // the caller logs a budget timeout as EAGAIN/EWOULDBLOCK - keep that contract
+            return false;
+        }
+        // Poll in at most 50ms slices, so the deadline is enforced by our own clock check above,
+        // not by any single long syscall that an emulator might mishandle.
+        uint64_t remaining = deadline - now;
+        if (remaining > 50000000ULL)
+            remaining = 50000000ULL;
+        int waitMs = (int)((remaining + 999999ULL) / 1000000ULL);
+
+        struct pollfd pfd = {.fd = sock, .events = POLLIN};
+        if (poll(&pfd, 1, waitMs) <= 0)
+            continue; // nothing readable yet (or poll failed) - the deadline check above ends this
+
+        ssize_t n = recv(sock, p + received, sizeof(SolarNxSessionConfig) - received, MSG_DONTWAIT);
+        if (n == 0)
+            return false; // peer closed mid-handshake
+        if (n < 0)
+        {
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                return false;
+            continue; // spurious wakeup, nothing actually readable - keep polling
+        }
+        received += (size_t)n;
+    }
+    return true;
+}
+
 bool networkAcceptHid(void)
 {
+    // Every accept attempt is a fresh handshake: drop the previous session's config first, so
+    // networkWaitForSessionConfig() (video.c) can't start a new stream off the old session's
+    // values while this session's SessionConfig is still in flight. Used to stay true from the
+    // previous session forever, which only ever worked because video.c happened to re-read it
+    // in time.
+    mutexLock(&s_sessionConfigMutex);
+    s_sessionConfigReady = false;
+    mutexUnlock(&s_sessionConfigMutex);
+
     if (s_internet)
     {
         transportBeginSession();
@@ -191,45 +285,62 @@ bool networkAcceptHid(void)
         int noDelay = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 
-        // sendAll()'s send() calls are otherwise unbounded blocking - if the host ever stops draining
-        // this socket for any reason (confirmed live: HID silently stopped responding after several
-        // minutes, no error logged anywhere, consistent with the send thread being stuck inside a
-        // blocking send() forever once the TCP send buffer filled), the thread would hang forever
-        // with nothing to log, since it never gets back out of the syscall to log anything. This turns
-        // that into a bounded wait: send() starts returning -1/EAGAIN-ish behavior once nothing drains
-        // for this long, which sendAll() (via networkSendHid's caller) already treats as a failure -
-        // triggering the normal reconnect path instead of hanging indefinitely.
-        struct timeval sendTimeout;
-        sendTimeout.tv_sec = 3;
-        sendTimeout.tv_usec = 0;
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
-
-        // The host (SessionController.cs) writes this immediately after connecting, before any
-        // SolarNxHidPacket traffic starts the other way - block reading it now, before this accept is
-        // considered successful. A failure here (connection dropped mid-handshake, etc.) is treated
-        // exactly like a failed accept - the caller goes back to waiting for a fresh connection.
-        // A connection that drops mid-handshake is skipped, not fatal: this used to return false,
-        // and the caller then ended the HID thread for good - confirmed live: one failed handshake
-        // right after a library game was picked left no HID session at all (black screen, and the
-        // hold-Minus menu gesture - detected in the HID loop - dead too).
-        SolarNxSessionConfig config;
-        if (!recvAll(sock, &config, sizeof(config)))
-        {
-            logWrite("network", "HID handshake failed (errno %d) - waiting for the next connection", errno);
-            close(sock);
-            continue;
-        }
-
         // While the app-selection menu is up nothing calls accept(), but the kernel still completes
         // the host's connects into the listen backlog; the host gives up on each after 3s of no HID data
         // and closes it. Confirmed live: right after a library game was picked, the first accept()
         // returned such a dead connection, its SessionConfig was still buffered, the first send failed -
         // and main.c read that as "the host ended the library session" and went straight back to the
-        // menu, so the pick never reached the host at all. Skip anything already closed and wait for a
-        // live connect (the host retries every ~1s).
+        // menu, so the pick never reached the host at all. Runs here, before anything blocking on the
+        // socket (it used to run only after the SessionConfig read below): skip anything already
+        // closed and wait for a live connect (the host retries every ~1s).
         if (connectionAlreadyClosed(sock))
         {
             logWrite("network", "skipping a stale HID connection (host already closed it while we weren't accepting)");
+            close(sock);
+            continue;
+        }
+
+        // sendAllPoll() now enforces its own 3s budget with poll() + MSG_DONTWAIT (see there), so
+        // this is no longer load-bearing for the HID send path. Kept as a bound for any future
+        // blocking send on this socket: if the host ever stops draining it (confirmed live: HID
+        // silently stopped responding after several minutes, no error logged anywhere, consistent
+        // with the send thread being stuck inside a blocking send() forever once the TCP send buffer
+        // filled), a blocking send would otherwise hang forever with nothing to log.
+        struct timeval sendTimeout;
+        sendTimeout.tv_sec = 3;
+        sendTimeout.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+
+        // Kept from when the SessionConfig read below was a blocking recvAll() bounded by exactly
+        // this timeout (a peer that connects but never sends anything - a stray port scan, a wedged
+        // host - used to block this thread forever). Nothing on this socket sits in a blocking recv
+        // anymore: the config read is polled (readSessionConfigPoll) and networkWaitForHost reads
+        // with poll/MSG_DONTWAIT - so this never fires in practice, but if a future path ever does
+        // block on recv it still gets the same 5s bound instead of hanging forever.
+        struct timeval recvTimeout;
+        recvTimeout.tv_sec = 5;
+        recvTimeout.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, sizeof(recvTimeout));
+
+        // The host (SessionController.cs) writes this immediately after connecting, before any
+        // SolarNxHidPacket traffic starts the other way - read it now (non-blocking, polled - see
+        // readSessionConfigPoll for why) before this accept is considered successful. A failure
+        // here (connection dropped mid-handshake, etc.) is treated exactly like a failed accept -
+        // the caller goes back to waiting for a fresh connection. A connection that drops
+        // mid-handshake is skipped, not fatal: this used to return false, and the caller then
+        // ended the HID thread for good - confirmed live: one failed handshake right after a
+        // library game was picked left no HID session at all (black screen, and the hold-Minus
+        // menu gesture - detected in the HID loop - dead too).
+        SolarNxSessionConfig config;
+        if (!readSessionConfigPoll(sock, &config))
+        {
+            // readSessionConfigPoll() reports the 5s budget running out as EAGAIN and leaves every
+            // other failure's errno alone - distinguish the two for the log; both paths close the
+            // socket and go back around to accept().
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                logWrite("network", "no SessionConfig within 5s of the accept - skipping this connection");
+            else
+                logWrite("network", "HID handshake failed (errno %d) - waiting for the next connection", errno);
             close(sock);
             continue;
         }
@@ -274,10 +385,14 @@ bool networkSendHid(const SolarNxHidPacket *pkt)
     if (s_clientSock < 0)
         return false;
 
-    if (!sendAll(s_clientSock, s_hidMarker, sizeof(s_hidMarker)))
-        return false;
-
-    return sendAll(s_clientSock, pkt, sizeof(*pkt));
+    // One send for marker + packet (audit L4): the two separate sendAll() calls used to go out as
+    // two TCP segments. The wire bytes are identical - the same 8 marker bytes, then the same
+    // 224-byte packet, same order - just handed to the kernel in one 232-byte buffer so they can
+    // share a segment.
+    uint8_t frame[SOLARNX_HID_MARKER_SIZE + SOLARNX_HID_PAYLOAD_SIZE];
+    memcpy(frame, s_hidMarker, SOLARNX_HID_MARKER_SIZE);
+    memcpy(frame + SOLARNX_HID_MARKER_SIZE, pkt, sizeof(*pkt));
+    return sendAllPoll(s_clientSock, frame, sizeof(frame));
 }
 
 bool networkFlushControl(void)
@@ -313,7 +428,7 @@ bool networkFlushControl(void)
         uint16_t frameLength = (uint16_t)(1 + length);
         memcpy(head + SOLARNX_HID_MARKER_SIZE, &frameLength, 2);
         head[SOLARNX_HID_MARKER_SIZE + 2] = type;
-        if (!sendAll(s_clientSock, head, sizeof(head)) || (length > 0 && !sendAll(s_clientSock, payload, length)))
+        if (!sendAllPoll(s_clientSock, head, sizeof(head)) || (length > 0 && !sendAllPoll(s_clientSock, payload, length)))
             return false;
     }
     return true;

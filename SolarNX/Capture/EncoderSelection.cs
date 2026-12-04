@@ -204,10 +204,17 @@ internal static class EncoderSelection
 
     // Same tuning as H264Args, per encoder. AMF: header_insertion_mode idr + gops_per_idr 1 put
     // VPS/SPS/PPS on every keyframe and make every keyframe an IDR (the Switch starts decoding at one).
+    // NVENC also gets -multipass qres (Sunshine's low-latency practice: the two-pass's first pass at
+    // quarter resolution distributes bitrate better with no visible latency cost, and -zerolatency 1
+    // / -delay 0 above are what actually keep the frame pipeline empty). Verified against the bundled
+    // ffmpeg's own `-h encoder=...nvenc` output: the option exists on both h264_nvenc and hevc_nvenc,
+    // and this build's value names are disabled|qres|fullres - NOT the none|quarter_res|full_res
+    // Sunshine's docs use ("-multipass quarter_res" is rejected outright here: "Error applying
+    // encoder options: Invalid argument", while "-multipass qres" opens fine).
     private static string HevcArgs(EncoderKind kind, int keyframeInterval) => kind switch
     {
         EncoderKind.Nvenc =>
-            $"-c:v hevc_nvenc -gpu 0 -preset p4 -tune ll -rc cbr -zerolatency 1 -delay 0 -rc-lookahead 0 -bf 0 -profile:v main -g {keyframeInterval}",
+            $"-c:v hevc_nvenc -gpu 0 -preset p4 -tune ll -multipass qres -rc cbr -zerolatency 1 -delay 0 -rc-lookahead 0 -bf 0 -profile:v main -g {keyframeInterval}",
         EncoderKind.Amf =>
             $"-c:v hevc_amf -usage ultralowlatency -quality speed -rc cbr -latency 1 -async_depth 1 -preencode 0 -header_insertion_mode idr -gops_per_idr 1 -bf 0 -profile:v main -g {keyframeInterval}",
         EncoderKind.Qsv =>
@@ -221,8 +228,9 @@ internal static class EncoderSelection
     {
         // -delay 0 -rc-lookahead 0: NVENC still buffers a few frames in a low-latency preset
         // without them. "p4" keeps real motion-search effort while staying well within real time.
+        // -multipass qres: see the comment above HevcArgs (bundled build's value spelling is qres).
         EncoderKind.Nvenc =>
-            $"-c:v h264_nvenc -gpu 0 -preset p4 -tune ll -rc cbr -zerolatency 1 -delay 0 -rc-lookahead 0 -bf 0 -profile:v high -g {keyframeInterval}",
+            $"-c:v h264_nvenc -gpu 0 -preset p4 -tune ll -multipass qres -rc cbr -zerolatency 1 -delay 0 -rc-lookahead 0 -bf 0 -profile:v high -g {keyframeInterval}",
         // header_spacing = the keyframe interval: SPS/PPS with every keyframe, so the Switch can start
         // decoding mid-stream (the stream has no out-of-band headers). async_depth 1: AMF otherwise keeps
         // up to 16 frames in flight.

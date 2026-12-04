@@ -30,6 +30,8 @@ typedef struct {
     uint32_t shardsRecovered;   // data shards rebuilt from parity
     uint32_t datagramsRejected; // not our format (an older host sending MPEG-TS), or inconsistent
     uint32_t datagramsLate;     // arrived for a frame already given up on - reordering beyond the two-frame window
+    uint32_t framesRejected;    // frame header/meta refused (size 0, over the cap, bad block count)
+    uint32_t startFrameFailed;  // startFrame() could not set the frame up (metadata or allocation)
 } ReassemblyStats;
 
 bool reassemblyInit(void);
@@ -48,6 +50,19 @@ void reassemblyRequestKeyframe(void);
 bool reassemblyPush(const uint8_t *datagram, size_t length, ReassembledFrame *out);
 
 bool reassemblyNext(ReassembledFrame *out);
+
+// Called on recv timeouts: if the expected frame has been incomplete for longer than the expiry
+// window while the next slot already holds a complete frame, gives the expected one up and tries
+// to hand the complete frame out. Returns true and fills *out when one was handed out.
+bool reassemblyTick(ReassembledFrame *out);
+
+// Incremented whenever the stream is (re)started - reassemblyReset, or a frame-number jump that
+// looks like a new stream. The decode thread reopens the decoder on the next keyframe of a new
+// generation (dock/undock restarts the encoder at a new resolution - see video.c).
+uint32_t reassemblyGeneration(void);
+
+// True while complete frames are being dropped waiting for a keyframe (after a loss/decoder error).
+bool reassemblyNeedsKeyframe(void);
 
 // Free-running counters (never reset) - read from other threads as plain words, telemetry only.
 const ReassemblyStats *reassemblyStats(void);

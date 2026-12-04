@@ -15,3 +15,13 @@
 // keeps animating afterwards, so the cosmos background doesn't reset/jump when the menu hands off
 // to the post-selection waiting screen.
 SolarNxAppTarget runAppSelectMenu(MenuContext *context, StarSystem *starSystem);
+
+#ifdef SOLARNX_TEST_AUTOPICK
+// Testing-build only (Makefile: TEST_AUTOPIICK=1 -> -DSOLARNX_TEST_AUTOPICK): arms the next
+// runAppSelectMenu() to pick the Steam tile (index 0, SolarNxAppTarget_BigPicture) without any
+// real input - the Ryubing emulator's guest input is unreliable. main.c arms it right after
+// initNetwork() finishes; the pick itself is performed by the menu's own frame loop and only
+// fires once the host has made contact - it is the same pick the A press on that tile performs,
+// ending in the same inputSetAppTarget() call.
+void menuRequestSteamForTest(void);
+#endif

@@ -49,6 +49,20 @@ public sealed class InternetSession : ISessionController
     private readonly SwitchCompatibility _compatibility;
     private readonly object _lock = new();
     private CancellationTokenSource? _runCts;
+
+    // The background loops of the current run (receive, relays, watchdog, rendezvous). Kept so
+    // Stop() can wait them out before disposing _runCts - see Stop's comment for why that order
+    // matters.
+    private Task[]? _runTasks;
+
+    // The EndSession task ForceDisconnect fires off its caller's thread (the callers - the
+    // orchestrator's watchers - hold the pipeline gate, and SessionStopped's handler wants that
+    // gate, so EndSession must not run on them). Tracked next to _runTasks: untracked, a
+    // thread-pool-starved run could let its SessionStopped land only after the NEXT session's
+    // start had already read AppOrchestrator's _lastStopTeardown, and the fresh session would lose
+    // the stop->start ordering guarantee. Stop() waits this out with the loops, same 2s budget.
+    private Task? _endSessionTask;
+
     private UdpClient? _socket;
     private UdpClient? _videoRelay;
     private UdpClient? _audioRelay;
@@ -124,6 +138,10 @@ public sealed class InternetSession : ISessionController
         _compatibility = compatibility;
     }
 
+    // Set right before SessionStopped is raised - see ISessionController.LastStopWasDropout.
+    private volatile bool _lastStopWasDropout;
+    public bool LastStopWasDropout => _lastStopWasDropout;
+
     public PeerVersion? SessionPeer
     {
         get { lock (_lock) return _peerVersion is { IsLegacy: false } version && _toSwitch is not null ? version : null; }
@@ -191,23 +209,81 @@ public sealed class InternetSession : ISessionController
 
         _runCts = new CancellationTokenSource();
         var ct = _runCts.Token;
-        _ = Task.Run(() => ReceiveLoopAsync(_socket, ct));
-        _ = Task.Run(() => RelayLoopAsync(_videoRelay, InternetWire.Type.Video, ct));
-        _ = Task.Run(() => RelayLoopAsync(_audioRelay, InternetWire.Type.Audio, ct));
-        _ = Task.Run(() => WatchdogLoopAsync(ct));
+        // Every loop goes through ObserveAsync: a fire-and-forget task that faults with an
+        // unobserved exception (e.g. a disposed token reaching Task.Delay after a delayed Stop)
+        // would otherwise only ever surface on a finalizer, with no log line to explain it.
+        var loops = new List<Task>
+        {
+            Task.Run(() => ObserveLoopAsync(ReceiveLoopAsync(_socket, ct), "receive")),
+            Task.Run(() => ObserveLoopAsync(RelayLoopAsync(_videoRelay, InternetWire.Type.Video, ct), "video relay")),
+            Task.Run(() => ObserveLoopAsync(RelayLoopAsync(_audioRelay, InternetWire.Type.Audio, ct), "audio relay")),
+            Task.Run(() => ObserveLoopAsync(WatchdogLoopAsync(ct), "watchdog")),
+        };
         if (!string.IsNullOrWhiteSpace(_config.RendezvousServer))
-            _ = Task.Run(() => RendezvousLoopAsync(ct));
+            loops.Add(Task.Run(() => ObserveLoopAsync(RendezvousLoopAsync(ct), "rendezvous")));
+        _runTasks = loops.ToArray();
         Logger.Log("InternetSession", $"listening on UDP {Port} (Internet mode, experimental)");
     }
 
+    // Observes one background loop task: the expected shutdown outcomes (cancellation, the token or
+    // socket being torn down under the loop) are swallowed silently, anything else is logged -
+    // including from the loops themselves, which keep their own finer-grained catches.
+    private static async Task ObserveLoopAsync(Task loop, string name)
+    {
+        try { await loop; }
+        catch (OperationCanceledException) { /* the way every loop ends on Stop */ }
+        catch (ObjectDisposedException) { /* socket/token disposed under it - same shutdown */ }
+        catch (Exception ex) { Logger.Log("InternetSession", $"{name} loop ended unexpectedly: {ex}"); }
+    }
+
+    // Idempotent and best-effort, never throws. History: this used to be
+    // `_runCts?.Cancel(); _runCts?.Dispose();` back to back - disposing the token source while the
+    // receive/relay/watchdog tasks were still awaiting on its token. Those awaits then faulted with
+    // ObjectDisposedException instead of the clean OperationCanceledException every loop expects
+    // (unobserved task exceptions - invisible, and a real race whenever a Stop landed while a
+    // datagram was in flight). Now: cancel first, wait the loops out with a bounded wait, and only
+    // then dispose the source. The loops return within milliseconds once the sockets below are
+    // disposed, so the two-second cap is really only there for a loop stuck in a rendezvous DNS
+    // lookup - that one simply finishes on its own later, and ObserveLoopAsync keeps its outcome
+    // from being unobserved even then. A second Stop is a no-op (nothing left to cancel/wait).
     public void Stop()
     {
-        _runCts?.Cancel();
-        _runCts?.Dispose();
-        _runCts = null;
+        CancellationTokenSource? cts;
+        Task[]? tasks;
+        lock (_lock)
+        {
+            cts = _runCts;
+            _runCts = null;
+            cts?.Cancel();
+            tasks = _runTasks;
+            _runTasks = null;
+            // ForceDisconnect's teardown joins the loops in the one wait below - see the
+            // _endSessionTask field for why it must not outlive this Stop.
+            var endSession = _endSessionTask;
+            _endSessionTask = null;
+            if (endSession is not null)
+            {
+                var merged = new Task[(tasks?.Length ?? 0) + 1];
+                tasks?.CopyTo(merged, 0);
+                merged[^1] = endSession;
+                tasks = merged;
+            }
+        }
         EndSession("stopped", notifySwitch: true);
         lock (_lock) ForgetPeer();
-        DisposeSockets();
+        DisposeSockets(); // unblocks any receive the cancellation didn't reach yet
+        if (tasks is not null)
+        {
+            try { Task.WaitAll(tasks, TimeSpan.FromSeconds(2)); }
+            catch (AggregateException ex)
+            {
+                foreach (var inner in ex.InnerExceptions)
+                    if (inner is not OperationCanceledException && inner is not ObjectDisposedException)
+                        Logger.Log("InternetSession", $"stop: background task faulted: {inner.Message}");
+            }
+            catch (Exception) { /* the 2s cap expired - the remaining loop ends on its own */ }
+        }
+        cts?.Dispose();
     }
 
     // Off the caller's thread, as in Wi-Fi mode (there it only closes the socket and the read loop
@@ -218,7 +294,10 @@ public sealed class InternetSession : ISessionController
     public void ForceDisconnect()
     {
         lock (_lock) _endedByPcUtc = DateTime.UtcNow;
-        _ = Task.Run(() => EndSession("ended by the PC", notifySwitch: true));
+        // The task is handed to _endSessionTask (under _lock) so the next Stop() waits it out
+        // together with the run loops - see the _endSessionTask field.
+        var endSession = Task.Run(() => EndSession("ended by the PC", notifySwitch: true));
+        lock (_lock) _endSessionTask = endSession;
     }
 
     public ValueTask DisposeAsync()
@@ -504,7 +583,7 @@ public sealed class InternetSession : ISessionController
                 Logger.Log("InternetSession", $"'{device.Name}' connected from {from}");
             }
         }
-        if (endOld) EndSession("the Switch reconnected", notifySwitch: false);
+        if (endOld) EndSession("the Switch reconnected", notifySwitch: false, dropout: true);
         Send(socket, welcome, from);
     }
 
@@ -626,7 +705,7 @@ public sealed class InternetSession : ISessionController
                 inputStalled = _sessionActive && DateTime.UtcNow - _lastInputUtc > InputIdleTimeout;
                 peerGone = _peer is not null && DateTime.UtcNow - _lastFromPeerUtc > PeerIdleTimeout;
             }
-            if (inputStalled) EndSession($"no input for {InputIdleTimeout.TotalSeconds:0}s - treating the Switch as gone", notifySwitch: false);
+            if (inputStalled) EndSession($"no input for {InputIdleTimeout.TotalSeconds:0}s - treating the Switch as gone", notifySwitch: false, dropout: true);
             if (peerGone)
             {
                 lock (_lock) ForgetPeer();
@@ -635,7 +714,7 @@ public sealed class InternetSession : ISessionController
         }
     }
 
-    private void EndSession(string reason, bool notifySwitch)
+    private void EndSession(string reason, bool notifySwitch, bool dropout = false)
     {
         IPEndPoint? peer;
         lock (_lock)
@@ -649,6 +728,7 @@ public sealed class InternetSession : ISessionController
             for (var i = 0; i < 3; i++) SendSealed(socket, InternetWire.Type.End, [], peer); // a lost End would leave the Switch waiting
         }
         Logger.Log("InternetSession", $"session stopped: {reason}");
+        _lastStopWasDropout = dropout;
         SessionStopped?.Invoke();
     }
 

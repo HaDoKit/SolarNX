@@ -12,6 +12,13 @@ public interface ISessionController : IAsyncDisposable
     event Action? SessionStopped;
     event Action<HidPacket>? PacketReceived;
 
+    /// <summary>Read in a SessionStopped handler: true when the session ended because the link
+    /// dropped (the Switch went silent or reconnected), not because the player or the PC ended it.
+    /// The Switch is then likely to come straight back for the same game, so a library game is kept
+    /// running for a while instead of being closed (AppOrchestrator.OnSessionStopped). Always false
+    /// in Wi-Fi mode, which keeps its 0.2.4 behaviour.</summary>
+    bool LastStopWasDropout { get; }
+
     /// <summary>A control message from the Switch (Session/ControlWire.cs), Hello included. Raised
     /// on the network thread.</summary>
     event Action<ControlWire.ClientMessage, byte[]>? ControlReceived;

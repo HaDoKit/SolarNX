@@ -9,12 +9,21 @@
 #include "../common/rs/rs.h"
 #include "../common/logger/logger.h"
 
-#define MAX_FRAME_BYTES (8u * 1024u * 1024u)
+// 1080p keyframes are ~200KB-1MB, 4K ~2-4MB. The old 8MB cap only allowed an oversized/corrupt
+// size field to make startFrame() grow the slot buffer far past anything a real frame needs.
+#define MAX_FRAME_BYTES (4u * 1024u * 1024u)
 #define MAX_BLOCKS 255
 #define PADDING_BYTES 64 // AV_INPUT_BUFFER_PADDING_SIZE - libavcodec may read that far past the end
 // Frame numbers further than this from the current one (either way) mean the PC started a new
 // stream (ffmpeg restarted - VideoSender starts each one at a random number), not lost frames.
 #define STREAM_RESTART_DISTANCE 1000
+// Time-based expiry: an expected frame that has been incomplete this long while the next slot is
+// already complete is given up, so a lost tail never wedges the window forever (Wi-Fi window = 1
+// keeps one frame at a time and is unaffected - see reassemblyTick).
+#define EXPECTED_EXPIRY_NS 100000000ULL // 100ms
+// reassemblyReset() shrinks an idle slot back to this once it has grown past the threshold above.
+#define SLOT_BUFFER_TARGET (1u * 1024u * 1024u)
+#define SLOT_BUFFER_SHRINK_THRESHOLD (2u * 1024u * 1024u)
 
 typedef struct {
     int first;       // index of the block's first data shard in the frame
@@ -61,6 +70,22 @@ static int32_t s_window = 2;
 static bool s_needKeyframe = true;
 static ReassemblyStats s_stats;
 
+// Bumped on every (re)start of the stream so the decode thread can tell that the encoder was
+// restarted - e.g. dock/undock, which reopens it at a different resolution (see video.c).
+static uint32_t s_generation = 0;
+
+// Hot-path reject logging is rate-limited to one line per second (decode thread only).
+static uint64_t s_lastRejectLogTick = 0;
+
+static bool rejectLogAllowed(void)
+{
+    uint64_t now = armGetSystemTick();
+    if (armTicksToNs(now - s_lastRejectLogTick) < 1000000000ULL)
+        return false;
+    s_lastRejectLogTick = now;
+    return true;
+}
+
 // Frames given up on recently - a datagram of one of them is "late" (reordering the window couldn't
 // absorb), told apart from the harmless redundant parity of a frame already rebuilt.
 #define LOST_HISTORY 16
@@ -106,6 +131,19 @@ void reassemblyExit(void)
     }
 }
 
+// Best effort: a slot that grew for a 4K keyframe stays at that capacity forever otherwise. Only
+// shrink an idle slot; if realloc fails keep the old buffer (realloc leaves it untouched on NULL).
+static void shrinkIdleSlot(Frame *f)
+{
+    if (f->active || f->data == NULL || f->dataCapacity <= SLOT_BUFFER_SHRINK_THRESHOLD)
+        return;
+    uint8_t *smaller = realloc(f->data, SLOT_BUFFER_TARGET);
+    if (smaller == NULL)
+        return;
+    f->data = smaller;
+    f->dataCapacity = SLOT_BUFFER_TARGET;
+}
+
 void reassemblyReset(bool reorderWindow)
 {
     s_window = reorderWindow ? 2 : 1;
@@ -114,11 +152,24 @@ void reassemblyReset(bool reorderWindow)
     s_b->active = false;
     s_haveExpected = false;
     s_needKeyframe = true;
+    s_generation++;
+    shrinkIdleSlot(s_a);
+    shrinkIdleSlot(s_b);
 }
 
 void reassemblyRequestKeyframe(void)
 {
     s_needKeyframe = true;
+}
+
+uint32_t reassemblyGeneration(void)
+{
+    return s_generation;
+}
+
+bool reassemblyNeedsKeyframe(void)
+{
+    return s_needKeyframe;
 }
 
 const ReassemblyStats *reassemblyStats(void)
@@ -130,19 +181,36 @@ static bool startFrame(Frame *f, uint32_t number, uint32_t size, int blockCount,
 {
     f->active = false;
     if (size == 0 || size > MAX_FRAME_BYTES || blockCount == 0)
+    {
+        s_stats.framesRejected++;
+        s_stats.startFrameFailed++;
+        if (rejectLogAllowed())
+            logWrite("video", "rejecting frame %u: %u bytes, %d blocks", number, size, blockCount);
         return false;
+    }
 
     int dataShards = (int)((size + VIDEO_WIRE_SHARD_SIZE - 1) / VIDEO_WIRE_SHARD_SIZE);
     int perBlock = (dataShards + blockCount - 1) / blockCount;
     if (dataShards < blockCount || perBlock >= RS_MAX_SHARDS)
+    {
+        s_stats.framesRejected++;
+        s_stats.startFrameFailed++;
+        if (rejectLogAllowed())
+            logWrite("video", "rejecting frame %u: %u bytes does not fit %d blocks", number, size, blockCount);
         return false;
+    }
 
     size_t needed = (size_t)dataShards * VIDEO_WIRE_SHARD_SIZE + PADDING_BYTES;
     if (needed > f->dataCapacity)
     {
         uint8_t *grown = realloc(f->data, needed);
         if (grown == NULL)
+        {
+            s_stats.startFrameFailed++;
+            if (rejectLogAllowed())
+                logWrite("video", "frame %u: %zu-byte reassembly buffer allocation failed", number, needed);
             return false;
+        }
         f->data = grown;
         f->dataCapacity = needed;
     }
@@ -238,6 +306,7 @@ static Frame *slotFor(uint32_t number, uint32_t size, int blockCount, bool keyfr
         s_a->active = s_b->active = false;
         s_expected = number;
         s_needKeyframe = true; // a new stream starts mid-GOP as far as this side knows
+        s_generation++;        // new random frame numbers / a fresh keyframe stream - see video.c
         distance = 0;
     }
     if (distance < 0)
@@ -367,4 +436,24 @@ bool reassemblyNext(ReassembledFrame *out)
             return true;
     }
     return false;
+}
+
+bool reassemblyTick(ReassembledFrame *out)
+{
+    // Without this, a frame whose tail was lost stays "expected" forever whenever the datagrams
+    // that would push it past the window never come (the stream stalled for a moment, or the next
+    // frame was lost too): the complete frame already sitting in the other slot waits behind it.
+    // Only the two-frame window can get here - with the Wi-Fi window of 1 s_b is never active.
+    if (!s_haveExpected || !s_a->active || s_a->complete)
+        return false;
+    if (!(s_b->active && s_b->complete))
+        return false;
+    if (armTicksToNs(armGetSystemTick() - s_a->firstTick) < EXPECTED_EXPIRY_NS)
+        return false;
+
+    giveUpExpected();
+    // giveUpExpected() marks the loss (which sets need-keyframe): a complete frame that is not a
+    // keyframe is still dropped by deliver(), exactly as after any other loss - but the window has
+    // moved on, so the next keyframe is no longer stuck behind the incomplete frame.
+    return reassemblyNext(out);
 }

@@ -89,6 +89,12 @@ public sealed class VideoEncoder : IDisposable
     /// window's size moves away from this, the capture needs restarting with a new fit.</summary>
     public (int Width, int Height) CaptureSize { get; private set; }
 
+    /// <summary>Forward the client's free-running FEC counters to the running sender's adaptive
+    /// parity (Wi-Fi only, Config.AdaptiveFec). A no-op when no sender is running - the next
+    /// VideoSender simply starts at the default 20%.</summary>
+    public void OnClientTelemetry(uint recoveredPacketCount, uint lostFrameCount)
+        => _sender?.OnClientTelemetry(recoveredPacketCount, lostFrameCount);
+
     /// <summary>True once ffmpeg has gone too long without reporting encode progress - before the
     /// first frame, "too long" is <see cref="StartupGrace"/> (cold start can legitimately take a
     /// while); afterward it's <paramref name="threshold"/>, the caller-supplied steady-state limit.
@@ -139,7 +145,10 @@ public sealed class VideoEncoder : IDisposable
         ActiveCodec = codec;
         var pixelFormat = EncoderSelection.PixelFormat(encoder);
         _sender = new VideoSender(switchEndpoint, _config.Fps, codec,
-            internet: _config.ConnectionMode == Session.ConnectionMode.Internet);
+            internet: _config.ConnectionMode == Session.ConnectionMode.Internet,
+            adaptiveFec: _config.AdaptiveFec,
+            minParityPercent: _config.MinParityPercent,
+            maxParityPercent: _config.MaxParityPercent);
         _sender.WindowFps += fps => OutputFps?.Invoke(fps);
         // RTP over plain udp:// (not rtp://, which would also send RTCP to a second port nobody
         // listens on). Loopback has no 1500-byte MTU: big packets keep a frame to a few datagrams.
@@ -177,16 +186,32 @@ public sealed class VideoEncoder : IDisposable
             // AppOrchestrator notices the new size and restarts with a new fit. capture_cursor=0: the
             // first user's mouse pointer has no business in the Switch player's picture.
             var fit = WindowGeometry.Fit(clientW, clientH, streamWidth, streamHeight);
-            filterChain =
-                $"gfxcapture=hwnd={(ulong)captureWindow.ToInt64()}:capture_border=0:capture_cursor=0:resize_mode=scale_aspect:max_framerate={_config.Fps}:width={fit.Width}:height={fit.Height}," +
-                $"hwdownload,format=bgra,pad={streamWidth}:{streamHeight}:{fit.OffsetX}:{fit.OffsetY}:black,fps={_config.Fps},format={pixelFormat}";
+            var source = $"gfxcapture=hwnd={(ulong)captureWindow.ToInt64()}:capture_border=0:capture_cursor=0:resize_mode=scale_aspect:max_framerate={_config.Fps}:width={fit.Width}:height={fit.Height}";
+            // A window of the stream's own aspect (a 16:9 game full screen) needs no bars: with NVENC
+            // the frames then stay on the GPU, as in the monitor branch below. Window capture also
+            // gets the game's own presents - seen live, Valor Mortis' video cutscenes froze on the
+            // Switch with monitor capture while playing smoothly on the PC (the desktop compositor
+            // doesn't recompose while video goes through a hardware overlay plane).
+            var noBars = fit.OffsetX == 0 && fit.OffsetY == 0 && fit.Width == streamWidth && fit.Height == streamHeight;
+            filterChain = encoder == EncoderKind.Nvenc && noBars
+                ? $"{source},fps={_config.Fps},setparams=range=tv:colorspace=bt709"
+                : $"{source},hwdownload,format=bgra,pad={streamWidth}:{streamHeight}:{fit.OffsetX}:{fit.OffsetY}:black,fps={_config.Fps},format={pixelFormat}";
             CaptureSize = (clientW, clientH);
         }
         else
         {
             if (captureWindow != IntPtr.Zero) Logger.Log("ffmpeg-video", $"window {captureWindow} has no client area - capturing the monitor instead");
             CaptureWindow = IntPtr.Zero;
-            filterChain = $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},hwdownload,format=bgra,fps={_config.Fps},format={pixelFormat}";
+            // NVENC takes the captured D3D11 frames as they are and converts BGRA to YUV itself, on
+            // the GPU - no hwdownload (a GPU->CPU copy the CPU has to wait for), no CPU colour
+            // conversion, no upload back. Seen live: with Valor Mortis holding the GPU at 100% the
+            // round trip left 20-36 of 60 fps even at high GPU priority, and ffmpeg queued the rest.
+            // setparams: the frames come tagged full-range RGB ("pc, gbr"), which NVENC would write
+            // into the stream as is; what it encodes is limited-range BT.709 (levels checked against
+            // the CPU path: identical). Other encoders keep the CPU path (untested with GPU frames).
+            filterChain = encoder == EncoderKind.Nvenc
+                ? $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},fps={_config.Fps},setparams=range=tv:colorspace=bt709"
+                : $"gfxcapture=monitor_idx=0:resize_mode=scale:max_framerate={_config.Fps}:width={streamWidth}:height={streamHeight},hwdownload,format=bgra,fps={_config.Fps},format={pixelFormat}";
         }
 
         var args = string.Join(' ', new[]
@@ -198,7 +223,14 @@ public sealed class VideoEncoder : IDisposable
             // SPS/PPS in front of every keyframe, whichever encoder - the Switch has no other way to
             // get them (no SDP), and needs them to start decoding at any keyframe.
             "-bsf:v dump_extra=freq=keyframe",
-            $"-b:v {bitrate} -minrate {bitrate} -maxrate {bitrate} -bufsize {bitrate}",
+            // VBV buffer of VbvFrames frames, not a whole second: it bounds the largest frame. With
+            // -bufsize = one second's bitrate a keyframe of a detailed scene reached ~200KB at 8 Mbps
+            // (measured: ~146 datagrams, ~175 with parity, out within a few ms) - seen live as
+            // Valor Mortis' video cutscenes freezing on the Switch: "1 datagram rebuilt, 80 frames
+            // lost", i.e. whole keyframes gone in the burst, the picture held until the next one,
+            // which was as big. Four frames: keyframes measured at <=62KB (44 datagrams), ordinary
+            // frames unchanged.
+            $"-b:v {bitrate} -minrate {bitrate} -maxrate {bitrate} -bufsize {Math.Max(200, bitrateKbps * VbvFrames / Math.Max(1, _config.Fps))}k",
             // -flush_packets 1: pushes each encoded packet onto the socket immediately instead of
             // letting ffmpeg's own output muxer batch them up first.
             "-flush_packets 1",
@@ -211,6 +243,7 @@ public sealed class VideoEncoder : IDisposable
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                RedirectStandardInput = true, // "q" - see Stop
                 UseShellExecute = false,
                 CreateNoWindow = true,
             },
@@ -246,18 +279,38 @@ public sealed class VideoEncoder : IDisposable
         Logger.Log("ffmpeg-video", $"starting: {ffmpegPath} {args}");
         _ffmpeg.Start();
         ChildProcessJob.Assign(_ffmpeg); // dies with this process even on a crash/debugger stop - see ChildProcessJob
+        GpuPriority.RaiseFor(_ffmpeg);   // ahead of a game that holds the GPU at 100% - see GpuPriority
         _ffmpeg.BeginErrorReadLine();
         _ffmpeg.BeginOutputReadLine(); // the rtp muxer prints its SDP there - read so the pipe can't fill
     }
+
+    private const int GracefulStopTimeoutMs = 1500;
+
+    // See the -bufsize argument in Start.
+    private const int VbvFrames = 4;
 
     public void Stop()
     {
         try
         {
-            if (_ffmpeg is { HasExited: false })
+            // Ask ffmpeg to quit ("q" on stdin) and kill it only if it doesn't. Seen live: nearly every
+            // NVIDIA driver reset (nvlddmkm event 153) that took Valor Mortis' D3D12 device down came
+            // the same second ffmpeg was killed outright - mid-capture, with its Windows.Graphics.Capture
+            // session and NVENC session still open. Quitting, ffmpeg closes both itself.
+            if (_ffmpeg is { HasExited: false } running)
             {
-                _ffmpeg.Kill();
-                _ffmpeg.WaitForExit(2000);
+                try
+                {
+                    running.StandardInput.Write('q');
+                    running.StandardInput.Flush();
+                }
+                catch { /* stdin already gone - kill below */ }
+                if (!running.WaitForExit(GracefulStopTimeoutMs))
+                {
+                    Logger.Log("ffmpeg-video", $"did not quit within {GracefulStopTimeoutMs}ms - killing");
+                    running.Kill();
+                    running.WaitForExit(2000);
+                }
             }
         }
         catch { /* best-effort teardown */ }

@@ -46,6 +46,23 @@ public sealed class Config
     /// with new args, since it has no live reconfigure of its own.</summary>
     public bool AdaptiveBitrate { get; set; } = false;
 
+    /// <summary>Wi-Fi only: let VideoSender vary the Reed-Solomon parity percentage from the client's
+    /// own FEC telemetry (videoRecoveredPacketCount/videoLostFrameCount) instead of the fixed 20%.
+    /// Sustained loss steps the parity up by 5% (up to <see cref="MaxParityPercent"/>), six clean
+    /// windows step it down by 5% (to <see cref="MinParityPercent"/>). Internet mode keeps its fixed
+    /// 40% - see VideoSender for why. Missing from an old config.json means the default (on); the
+    /// percentage bounds are clamped so a stale file cannot produce an unsafe parity.</summary>
+    public bool AdaptiveFec { get; set; } = true;
+
+    /// <summary>Lower bound of the adaptive Wi-Fi parity percentage (10% default). The block still
+    /// keeps at least 2 parity shards regardless (see VideoSender._minParityShards).</summary>
+    public int MinParityPercent { get; set; } = 10;
+
+    /// <summary>Upper bound of the adaptive Wi-Fi parity percentage (35% default). 35% of the
+    /// 64-shard block cap is 23 parity shards, well under ReedSolomon.MaxParity/MaxShards, so the
+    /// client's "frame must fit in one FEC block" check cannot be violated - see VideoSender.</summary>
+    public int MaxParityPercent { get; set; } = 35;
+
     /// <summary>H.264 encoder: Auto (default) picks the GPU's own hardware encoder, then Media
     /// Foundation, then the CPU - see Capture/EncoderSelection. A specific choice that doesn't work
     /// on this machine falls back to Auto.</summary>
@@ -97,17 +114,22 @@ public sealed class Config
     /// The settings' "check now" button works either way.</summary>
     public bool CheckForUpdates { get; set; } = true;
 
+    /// <summary>Push the Switch app from the update\ folder (SolarNX-Switch.nro + client-version.txt)
+    /// at start-up and when arming, if the Switch reports a different version (Update/SwitchUpdater).
+    /// The tray's "Update Switch" works either way.</summary>
+    public bool AutoUpdateSwitch { get; set; } = true;
+
     /// <summary>Debug mode: the Switch shows stream statistics over the video and opens its debug
     /// menu on Minus + Plus + ZL + ZR (changing the video settings below live); the NVENC preset and
     /// tuning appear in the PC settings.</summary>
     public bool DebugMode { get; set; } = false;
 
-    /// <summary>Adaptive NVENC preset (Capture/AdaptivePresetController): p7/hq, stepping down when the
-    /// GPU can't keep up. Off: <see cref="NvencPreset"/> / <see cref="NvencTune"/> as set.</summary>
-    public bool NvencAdaptive { get; set; } = true;
-
-    /// <summary>NVENC preset p1 (fastest) .. p7 (best quality) - see EncoderSelection.EncodeArgs.</summary>
-    public string NvencPreset { get; set; } = "p4";
+    /// <summary>NVENC preset p1 (fastest) .. p7 (best quality) - see EncoderSelection.EncodeArgs.
+    /// p3 with ll tuning: fast enough to keep 60 fps next to a game that holds the GPU at 100%.
+    /// 0.2.5 had an adaptive preset (p7/hq stepping down when the encoder fell short); removed - seen
+    /// live with Valor Mortis: p7 got 22 of 60 fps, ffmpeg queued the rest (the picture on the Switch
+    /// fell ~10s behind), and every step was another encoder restart while the game was starting.</summary>
+    public string NvencPreset { get; set; } = "p3";
 
     /// <summary>NVENC tuning: ll (low latency, default), ull (ultra-low latency), hq (high quality).</summary>
     public string NvencTune { get; set; } = "ll";
@@ -147,6 +169,14 @@ public sealed class Config
                 if (cfg is not null)
                 {
                     cfg.MigrateLegacyPorts();
+                    // Saved by 0.2.5 (it had the adaptive preset): back to p3/ll once - the key is
+                    // gone from the file after this save.
+                    if (json.Contains("\"NvencAdaptive\"", StringComparison.Ordinal))
+                    {
+                        cfg.NvencPreset = "p3";
+                        cfg.NvencTune = "ll";
+                        try { cfg.Save(); } catch { /* best-effort */ }
+                    }
                     return cfg;
                 }
             }
@@ -169,10 +199,40 @@ public sealed class Config
         if (LibraryPort == 2225) LibraryPort = 19003;
     }
 
+    // Save() is called from several threads at once - the UI thread (every settings change), the
+    // network thread (ApplyRemoteSetting, when the Switch's debug menu changes a video setting),
+    // and InternetSession (generating a HostId on Start). File.WriteAllText does not take kindly to
+    // a second writer while one is running (IOException - the file being open by another process),
+    // so two overlapping Save calls could fail or race each other's file contents. Writes are
+    // serialized with one lock, and serializing happens under it too so the JSON that lands in the
+    // file can't interleave two different property snapshots.
+    private static readonly object _saveLock = new();
+
     public void Save()
     {
-        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(ConfigPath, json);
+        lock (_saveLock)
+        {
+            // Engineering diary: Save is best-effort now (it never throws) and atomic. Before this,
+            // a disk-full/permission/AV-lock IOException escaped straight into whichever caller
+            // saved - including the HID network thread (ApplyRemoteSetting), where it could take the
+            // session down. It also wrote the real file in place, so a crash mid-write left a
+            // truncated config.json that the next start silently replaced with defaults. Write to a
+            // temp file next to it, then swap it in (File.Replace keeps the previous contents as
+            // .bak); on any failure the old config is still intact and the caller is not bothered.
+            var tempPath = ConfigPath + ".tmp";
+            try
+            {
+                var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(tempPath, json);
+                if (File.Exists(ConfigPath)) File.Replace(tempPath, ConfigPath, ConfigPath + ".bak", ignoreMetadataErrors: true);
+                else File.Move(tempPath, ConfigPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("Config", $"failed to save {ConfigPath}: {ex.Message}");
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+            }
+        }
     }
 
     /// <summary>Wi-Fi (default): the PC dials the Switch at <see cref="ClientIp"/>. Internet

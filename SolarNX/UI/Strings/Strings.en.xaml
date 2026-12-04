@@ -14,6 +14,8 @@
 
     <sys:String x:Key="Tray.Open">Open</sys:String>
     <sys:String x:Key="Tray.Exit">Exit</sys:String>
+    <sys:String x:Key="Tray.UpdateSwitch">Update Switch</sys:String>
+    <sys:String x:Key="Tray.UpdateSwitchBusy">Updating…</sys:String>
     <sys:String x:Key="Tray.Connected">SolarNX — connected</sys:String>
     <sys:String x:Key="Tray.Waiting">SolarNX — waiting</sys:String>
     <sys:String x:Key="Tray.Off">SolarNX — off</sys:String>
@@ -41,8 +43,6 @@
     <sys:String x:Key="Settings.Debug">Debug</sys:String>
     <sys:String x:Key="Settings.DebugMode">Debug mode</sys:String>
     <sys:String x:Key="Settings.DebugModeHint">The Switch shows statistics over the video: bitrate, losses, latency, decode time. Pressing − + ZL + ZR together opens a menu on the Switch to tune the video while playing. Needs SolarNX 0.2.5 or newer on the Switch.</sys:String>
-    <sys:String x:Key="Settings.NvencAdaptive">Adaptive NVENC preset</sys:String>
-    <sys:String x:Key="Settings.NvencAdaptiveHint">Starts at the best quality (p7, hq) and lowers the preset when the graphics card can't keep up with encoding, then tries to go back up. The network is handled by adaptive bitrate. NVIDIA graphics cards only.</sys:String>
     <sys:String x:Key="Settings.NvencPreset">NVENC preset</sys:String>
     <sys:String x:Key="Settings.NvencTune">NVENC tuning</sys:String>
     <sys:String x:Key="Settings.NvencHint">p1 is the fastest, p7 the best quality; ll is low latency (default), ull even lower, hq quality. NVIDIA graphics cards only. Applies at once, the picture freezes for about a second. A manual choice turns the adaptive preset off.</sys:String>

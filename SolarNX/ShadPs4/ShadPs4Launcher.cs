@@ -44,7 +44,7 @@ public sealed class ShadPs4Launcher
             return Task.FromResult(false);
         }
 
-        if (CandidateProcessNames(exePath).Any(name => Process.GetProcessesByName(name).Length > 0))
+        if (IsRunning(exePath))
         {
             Focus(exePath);
             return Task.FromResult(true);
@@ -142,6 +142,29 @@ public sealed class ShadPs4Launcher
         yield return configuredName;
         if (!string.Equals(configuredName, "shadPS4", StringComparison.OrdinalIgnoreCase))
             yield return "shadPS4";
+    }
+
+    /// <summary>True while any process matching the configured exe or "shadPS4" is alive. Used by
+    /// the session's watcher: unlike Steam, shadPS4 has no persistent background process, so the
+    /// process disappearing mid-session means the player's app is gone and the session must end
+    /// instead of streaming the bare desktop.</summary>
+    public bool IsRunning(string exePath)
+    {
+        foreach (var processName in CandidateProcessNames(exePath))
+        {
+            Process[] processes;
+            try { processes = Process.GetProcessesByName(processName); }
+            catch { continue; }
+            try
+            {
+                if (processes.Length > 0) return true;
+            }
+            finally
+            {
+                foreach (var process in processes) process.Dispose();
+            }
+        }
+        return false;
     }
 
     /// <summary>Brings shadPS4's window to the foreground if it's already running. No
@@ -282,9 +305,17 @@ public sealed class ShadPs4Launcher
     {
         foreach (var processName in CandidateProcessNames(exePath))
         {
-            foreach (var process in Process.GetProcessesByName(processName))
+            var processes = Process.GetProcessesByName(processName);
+            try
             {
-                if (process.MainWindowHandle != IntPtr.Zero) return process.MainWindowHandle;
+                foreach (var process in processes)
+                {
+                    if (process.MainWindowHandle != IntPtr.Zero) return process.MainWindowHandle;
+                }
+            }
+            finally
+            {
+                foreach (var process in processes) process.Dispose();
             }
         }
         return IntPtr.Zero;
