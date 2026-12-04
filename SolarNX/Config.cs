@@ -46,6 +46,23 @@ public sealed class Config
     /// with new args, since it has no live reconfigure of its own.</summary>
     public bool AdaptiveBitrate { get; set; } = false;
 
+    /// <summary>Wi-Fi only: let VideoSender vary the Reed-Solomon parity percentage from the client's
+    /// own FEC telemetry (videoRecoveredPacketCount/videoLostFrameCount) instead of the fixed 20%.
+    /// Sustained loss steps the parity up by 5% (up to <see cref="MaxParityPercent"/>), six clean
+    /// windows step it down by 5% (to <see cref="MinParityPercent"/>). Internet mode keeps its fixed
+    /// 40% - see VideoSender for why. Missing from an old config.json means the default (on); the
+    /// percentage bounds are clamped so a stale file cannot produce an unsafe parity.</summary>
+    public bool AdaptiveFec { get; set; } = true;
+
+    /// <summary>Lower bound of the adaptive Wi-Fi parity percentage (10% default). The block still
+    /// keeps at least 2 parity shards regardless (see VideoSender._minParityShards).</summary>
+    public int MinParityPercent { get; set; } = 10;
+
+    /// <summary>Upper bound of the adaptive Wi-Fi parity percentage (35% default). 35% of the
+    /// 64-shard block cap is 23 parity shards, well under ReedSolomon.MaxParity/MaxShards, so the
+    /// client's "frame must fit in one FEC block" check cannot be violated - see VideoSender.</summary>
+    public int MaxParityPercent { get; set; } = 35;
+
     /// <summary>H.264 encoder: Auto (default) picks the GPU's own hardware encoder, then Media
     /// Foundation, then the CPU - see Capture/EncoderSelection. A specific choice that doesn't work
     /// on this machine falls back to Auto.</summary>
@@ -96,6 +113,11 @@ public sealed class Config
     /// <summary>Look for a newer release on GitHub at start-up and once a day (Update/UpdateChecker).
     /// The settings' "check now" button works either way.</summary>
     public bool CheckForUpdates { get; set; } = true;
+
+    /// <summary>Push the Switch app from the update\ folder (SolarNX-Switch.nro + client-version.txt)
+    /// at start-up and when arming, if the Switch reports a different version (Update/SwitchUpdater).
+    /// The tray's "Update Switch" works either way.</summary>
+    public bool AutoUpdateSwitch { get; set; } = true;
 
     /// <summary>Debug mode: the Switch shows stream statistics over the video and opens its debug
     /// menu on Minus + Plus + ZL + ZR (changing the video settings below live); the NVENC preset and
@@ -177,10 +199,40 @@ public sealed class Config
         if (LibraryPort == 2225) LibraryPort = 19003;
     }
 
+    // Save() is called from several threads at once - the UI thread (every settings change), the
+    // network thread (ApplyRemoteSetting, when the Switch's debug menu changes a video setting),
+    // and InternetSession (generating a HostId on Start). File.WriteAllText does not take kindly to
+    // a second writer while one is running (IOException - the file being open by another process),
+    // so two overlapping Save calls could fail or race each other's file contents. Writes are
+    // serialized with one lock, and serializing happens under it too so the JSON that lands in the
+    // file can't interleave two different property snapshots.
+    private static readonly object _saveLock = new();
+
     public void Save()
     {
-        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(ConfigPath, json);
+        lock (_saveLock)
+        {
+            // Engineering diary: Save is best-effort now (it never throws) and atomic. Before this,
+            // a disk-full/permission/AV-lock IOException escaped straight into whichever caller
+            // saved - including the HID network thread (ApplyRemoteSetting), where it could take the
+            // session down. It also wrote the real file in place, so a crash mid-write left a
+            // truncated config.json that the next start silently replaced with defaults. Write to a
+            // temp file next to it, then swap it in (File.Replace keeps the previous contents as
+            // .bak); on any failure the old config is still intact and the caller is not bothered.
+            var tempPath = ConfigPath + ".tmp";
+            try
+            {
+                var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(tempPath, json);
+                if (File.Exists(ConfigPath)) File.Replace(tempPath, ConfigPath, ConfigPath + ".bak", ignoreMetadataErrors: true);
+                else File.Move(tempPath, ConfigPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("Config", $"failed to save {ConfigPath}: {ex.Message}");
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+            }
+        }
     }
 
     /// <summary>Wi-Fi (default): the PC dials the Switch at <see cref="ClientIp"/>. Internet

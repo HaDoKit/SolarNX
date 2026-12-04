@@ -14,6 +14,8 @@
 
     <sys:String x:Key="Tray.Open">Открыть</sys:String>
     <sys:String x:Key="Tray.Exit">Выход</sys:String>
+    <sys:String x:Key="Tray.UpdateSwitch">Обновить Switch</sys:String>
+    <sys:String x:Key="Tray.UpdateSwitchBusy">Обновление…</sys:String>
     <sys:String x:Key="Tray.Connected">SolarNX — подключено</sys:String>
     <sys:String x:Key="Tray.Waiting">SolarNX — ожидание</sys:String>
     <sys:String x:Key="Tray.Off">SolarNX — выключено</sys:String>

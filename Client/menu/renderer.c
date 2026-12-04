@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "fonts.h"
 #include "../common/lang/lang.h"
 
 #include <math.h>
@@ -61,7 +62,10 @@ MenuContext *makeRenderer(void)
     TTF_Init();
     chdir("romfs:/"); // romfs itself must already be mounted - see main.c's romfsInit()
 
-    if (R_FAILED(plInitialize(PlServiceType_User)))
+    // Embedded-only mode (testing build, see menu/fonts.c): skip the pl service entirely - on the
+    // firmware-less emulator plInitialize dies inside the emulator before ever returning. Every
+    // plExit below is guarded the same way: exiting without a matching initialize is invalid.
+    if (!menuFontsEmbeddedOnly() && R_FAILED(plInitialize(PlServiceType_User)))
     {
         logWrite("menu", "makeRenderer: plInitialize failed");
         SDL_Quit();
@@ -76,7 +80,8 @@ MenuContext *makeRenderer(void)
     {
         logWrite("menu", "makeRenderer: SDL_CreateWindow failed: %s", SDL_GetError());
         free(context);
-        plExit();
+        if (!menuFontsEmbeddedOnly())
+            plExit();
         SDL_Quit();
         return NULL;
     }
@@ -87,20 +92,30 @@ MenuContext *makeRenderer(void)
         logWrite("menu", "makeRenderer: SDL_CreateRenderer failed: %s", SDL_GetError());
         SDL_DestroyWindow(context->window);
         free(context);
-        plExit();
+        if (!menuFontsEmbeddedOnly())
+            plExit();
         SDL_Quit();
         return NULL;
     }
     SDL_SetRenderDrawBlendMode(context->renderer, SDL_BLENDMODE_BLEND);
 
+    // menuFontDataLoad picks shared fonts, or the bundled fallback when the testing-build marker
+    // (see menu/fonts.c) is around or the shared fonts come up short - on the firmware-less
+    // emulator a direct pl call would kill the app outright.
     PlFontData fontData, fontExtData;
-    plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
-    plGetSharedFontByType(&fontExtData, PlSharedFontType_NintendoExt);
-    context->font = FC_CreateFont();
-    FC_LoadFont_RW(context->font, context->renderer,
-        SDL_RWFromMem((void *)fontData.address, fontData.size),
-        SDL_RWFromMem((void *)fontExtData.address, fontExtData.size),
-        1, 40, FC_MakeColor(0, 0, 0, 255), TTF_STYLE_NORMAL);
+    if (!menuFontDataLoad(&fontData, &fontExtData))
+    {
+        logWrite("menu", "makeRenderer: no font data available - menu will be textless");
+        context->font = NULL;
+    }
+    else
+    {
+        context->font = FC_CreateFont();
+        FC_LoadFont_RW(context->font, context->renderer,
+            SDL_RWFromMem((void *)fontData.address, fontData.size),
+            SDL_RWFromMem((void *)fontExtData.address, fontExtData.size),
+            1, 40, FC_MakeColor(0, 0, 0, 255), TTF_STYLE_NORMAL);
+    }
 
     context->background = loadTexture(context, "romfs:/branding/background.png");
     context->wordmark = loadTexture(context, "romfs:/branding/wordmark.png");
@@ -119,7 +134,8 @@ void freeRenderer(MenuContext *context)
     if (context->renderer != NULL) SDL_DestroyRenderer(context->renderer);
     if (context->window != NULL) SDL_DestroyWindow(context->window);
     free(context);
-    plExit();
+    if (!menuFontsEmbeddedOnly()) // never plExit without the makeRenderer plInitialize
+        plExit();
     IMG_Quit();
     TTF_Quit();
     SDL_Quit();

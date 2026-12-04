@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
+using System.Windows.Threading;
 using SolarNX.Audio;
 using SolarNX.BigPicture;
 using SolarNX.Capture;
@@ -35,7 +36,40 @@ public sealed class AppOrchestrator : IDisposable
     private AppTarget? _activeTarget;
     private bool _pipelineActive;
     private System.Threading.Timer? _contentWindowWatcher;
+    private System.Threading.Timer? _shadWatcher;
+    private int _shadDeadTicks;
     private readonly AdaptiveBitrateController _adaptiveBitrate;
+
+    // Switch management/update channel (Session/SwitchConsole, Update/SwitchUpdater). Both are
+    // per-call TCP clients - they need no session and exist for the whole process.
+    private readonly SwitchConsole _switchConsole;
+    private readonly Update.SwitchUpdater _switchUpdater;
+    private int _switchAutoUpdateStarted; // 0/1 - the automatic update runs once per process
+    private static readonly TimeSpan SwitchAutoUpdateDelay = TimeSpan.FromSeconds(5);
+
+    // The Switch app can no longer restart itself, so when it is closed a staged .nro is applied
+    // over FTP. Re-checked once a minute: the drop-in folder may appear long after start-up, and
+    // the next launch is what actually picks the new build up. The handler is a no-op unless
+    // Config.AutoUpdateSwitch is set.
+    private readonly DispatcherTimer _switchUpdateTimer;
+    private static readonly TimeSpan SwitchUpdatePollInterval = TimeSpan.FromSeconds(60);
+
+    // Session lifetime for the summary lines (see OnSessionStarted/OnSessionStopped). Stopwatch,
+    // not DateTime math: it is monotonic and unaffected by wall-clock changes.
+    private readonly Stopwatch _sessionStopwatch = new();
+
+    // Shutdown state. _shuttingDown is checked by the Task.Run restart blocks so a restart queued
+    // just before Dispose does not touch encoders while they are being torn down. _disposed makes
+    // Dispose idempotent (the tray exit + app.Exit both end up here).
+    private volatile bool _shuttingDown;
+    private bool _disposed;
+
+    // Per-packet gamepad errors used to be logged on every single packet (hundreds of lines a
+    // second while ViGEm was unhappy). Throttled to one line per 5s; the count of suppressed
+    // repeats is folded into the next line.
+    private DateTime _lastGamepadErrorLogUtc = DateTime.MinValue;
+    private int _suppressedGamepadErrors;
+    private static readonly TimeSpan GamepadErrorLogInterval = TimeSpan.FromSeconds(5);
 
     // What the Switch reports about the video link (HidPacket.VideoRecoveredPacketCount /
     // VideoLostFrameCount), logged when it changed - the only view this side has of the parity working.
@@ -100,17 +134,59 @@ public sealed class AppOrchestrator : IDisposable
     {
         _config = config;
         _gamepads.SwapAbxy = config.SwitchButtonLayout;
+        // Per-tick content-window diagnostics only in DebugMode - see SteamLauncher.DebugLog.
+        _launcher.DebugLog = config.DebugMode;
+        // _libraryPusher before _session: CreateSession passes the library channel's liveness into
+        // the Wi-Fi session controller (its pre-session idle-timeout hold-open reads
+        // LastContactUtc), so the pusher must exist first. Its own "current session" lambda only
+        // reads _session when it pushes, so the not-yet-assigned _session is fine there.
+        _adaptiveBitrate = new AdaptiveBitrateController(config, ApplyAdaptiveBitrate);
+        _libraryPusher = new LibraryPusher(config, _library, AdoptSwitchButtonLayout, () => _session as InternetSession, Compatibility);
         _session = CreateSession();
         _gamepads.RumbleChanged += OnGameRumble;
         Native.QosMarking.Enabled = config.TrafficPriority;
-        _adaptiveBitrate = new AdaptiveBitrateController(config, ApplyAdaptiveBitrate);
-        _libraryPusher = new LibraryPusher(config, _library, AdoptSwitchButtonLayout, () => _session as InternetSession, Compatibility);
+        _switchConsole = new SwitchConsole(config);
+        _switchUpdater = new Update.SwitchUpdater(config, _switchConsole);
         Updates = new Update.UpdateChecker(config, Compatibility);
         Updates.Start();
+
+        // Auto-update the Switch app from update\ once per process, after a short delay so it does
+        // not compete with the app's own start-up (Steam discovery, the first config save). Arm()
+        // calls the same once-only gate if the app is armed before this fires.
+        _ = Task.Delay(SwitchAutoUpdateDelay).ContinueWith(_ => StartAutoUpdateSwitch(), TaskScheduler.Default);
+
+        // Periodic re-check (the start-up call above and Arm's call stay as they were): while the
+        // Switch app is closed, TryUpdateAsync falls back to FTP and applies a staged .new. The
+        // timer lives on the UI dispatcher, created here on the UI thread, and is stopped in Dispose.
+        _switchUpdateTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = SwitchUpdatePollInterval,
+        };
+        _switchUpdateTimer.Tick += OnSwitchUpdateTimerTick;
+        _switchUpdateTimer.Start();
     }
 
     /// <summary>Newer releases on GitHub - the home screen and the settings show them.</summary>
     public Update.UpdateChecker Updates { get; }
+
+    /// <summary>Acquires <see cref="_pipelineGate"/> for a fire-and-forget block, never throwing.
+    /// Returns false when the orchestrator is shutting down or the gate is already gone
+    /// (ObjectDisposedException) - the caller simply returns instead of letting an exception escape
+    /// an unobserved Task.Run. <paramref name="duringShutdown"/> is true only for the teardown
+    /// itself, which still has to run while _shuttingDown is set.</summary>
+    private async Task<bool> TryEnterPipelineGateAsync(bool duringShutdown = false)
+    {
+        if (!duringShutdown && _shuttingDown) return false;
+        try
+        {
+            await _pipelineGate.WaitAsync().ConfigureAwait(false);
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false; // Dispose raced this block - nothing left to do
+        }
+    }
 
     /// <summary>Asks for an encoder restart that picks up the adaptive bitrate - merged with
     /// other such requests and spaced out from the previous restart (see AdaptiveRestartGap). Any
@@ -135,7 +211,7 @@ public sealed class AppOrchestrator : IDisposable
                     if (wait <= TimeSpan.Zero) break;
                     await Task.Delay(wait);
                 }
-                await _pipelineGate.WaitAsync();
+                if (!await TryEnterPipelineGateAsync()) return;
                 try
                 {
                     string? reasons;
@@ -383,7 +459,7 @@ public sealed class AppOrchestrator : IDisposable
     {
         _ = Task.Run(async () =>
         {
-            await _pipelineGate.WaitAsync();
+            if (!await TryEnterPipelineGateAsync()) return;
             try
             {
                 if (_pipelineActive)
@@ -406,6 +482,7 @@ public sealed class AppOrchestrator : IDisposable
     /// <summary>The debug-mode toggle in the PC settings.</summary>
     public void DebugModeSettingChanged()
     {
+        _launcher.DebugLog = _config.DebugMode;
         SendOptions();
         SendDebugInfo();
     }
@@ -514,6 +591,49 @@ public sealed class AppOrchestrator : IDisposable
         }
         _session.Start();
         _libraryPusher.Start();
+        StartAutoUpdateSwitch();
+    }
+
+    /// <summary>The tray's "Update Switch": pushes update\SolarNX-Switch.nro if the Switch's
+    /// version differs from update\client-version.txt. Ignores Config.AutoUpdateSwitch (that only
+    /// gates the automatic calls). Never throws.</summary>
+    public async Task UpdateSwitchAsync()
+    {
+        try
+        {
+            var updated = await _switchUpdater.TryUpdateAsync();
+            Logger.Log("AppOrchestrator", updated ? "Switch update: done" : "Switch update: nothing to do or failed");
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("AppOrchestrator", $"Switch update failed: {ex}");
+        }
+    }
+
+    /// <summary>Starts the one-per-process automatic Switch update (Config.AutoUpdateSwitch=false
+    /// skips it; the tray item still calls UpdateSwitchAsync).</summary>
+    private void StartAutoUpdateSwitch()
+    {
+        if (!_config.AutoUpdateSwitch) return;
+        if (Interlocked.Exchange(ref _switchAutoUpdateStarted, 1) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try { await _switchUpdater.TryUpdateAsync(); }
+            catch (Exception ex) { Logger.Log("AppOrchestrator", $"Switch auto-update failed: {ex}"); }
+        });
+    }
+
+    /// <summary>Periodic re-check for a staged Switch update (see <see cref="SwitchUpdatePollInterval"/>).
+    /// Fire-and-forget: the timer callback must never throw, and TryUpdateAsync serializes itself on
+    /// its own gate. Gated by Config.AutoUpdateSwitch, unlike the tray's explicit UpdateSwitchAsync.</summary>
+    private void OnSwitchUpdateTimerTick(object? sender, EventArgs e)
+    {
+        if (_disposed || !_config.AutoUpdateSwitch) return;
+        _ = Task.Run(async () =>
+        {
+            try { await _switchUpdater.TryUpdateAsync(); }
+            catch (Exception ex) { Logger.Log("AppOrchestrator", $"Switch periodic update failed: {ex}"); }
+        });
     }
 
     /// <summary>The running Internet-mode session (null in Wi-Fi mode or while not armed) - the
@@ -524,13 +644,21 @@ public sealed class AppOrchestrator : IDisposable
     {
         ISessionController session = _config.ConnectionMode == ConnectionMode.Internet
             ? new InternetSession(_config, Compatibility)
-            : new SessionController(_config, Compatibility);
+            : new SessionController(_config, Compatibility, ClientAliveViaLibrary);
         session.SessionStarted += OnSessionStarted;
         session.SessionStopped += OnSessionStopped;
         session.PacketReceived += OnPacketReceived;
         session.ControlReceived += OnControlReceived;
         return session;
     }
+
+    /// <summary>The library channel heard from the Switch app within the last 20s - the liveness
+    /// signal <see cref="SessionController"/> uses to hold an idle pre-session HID connection open
+    /// (instead of a close/reconnect cycle every ~15s while the Switch sits in its own menu, where
+    /// the client deliberately doesn't accept HID traffic). LibraryPusher exchanges once every 5s
+    /// while armed, so a gap longer than this means the channel itself is really gone.</summary>
+    private bool ClientAliveViaLibrary() =>
+        _libraryPusher.LastContactUtc is { } last && DateTimeOffset.UtcNow - last < TimeSpan.FromSeconds(20);
 
     /// <summary>Disarms the app - stops listening entirely. If a client was actually connected,
     /// this also triggers the normal disconnect cleanup (close the game, exit Big Picture, stop
@@ -572,7 +700,11 @@ public sealed class AppOrchestrator : IDisposable
         _resizePending = true;
         _ = Task.Run(async () =>
         {
-            await _pipelineGate.WaitAsync();
+            if (!await TryEnterPipelineGateAsync())
+            {
+                _resizePending = false; // shutdown: nothing left to resize
+                return;
+            }
             try
             {
                 var size = CurrentStreamSize();
@@ -592,6 +724,17 @@ public sealed class AppOrchestrator : IDisposable
         _switchDisplayHeight = _reportedDisplayHeight = firstPacket.DisplayHeight;
         _displayReportedUtc = DateTime.UtcNow;
         Logger.Log("AppOrchestrator", "OnSessionStarted: entered, waiting for pipeline gate");
+        // Deterministic stop->start ordering (see OnSessionStopped's comment): wait out any
+        // still-running teardown of the previous session before queueing on the gate. Normally long
+        // done by now (the reconnect delay alone guarantees it); it only ever matters while the
+        // previous session's start was still holding the gate when its stop got queued - without
+        // this wait, whichever waiter the semaphore happens to release first could reorder the two.
+        var previousStop = _lastStopTeardown;
+        if (previousStop is not null)
+        {
+            try { await previousStop; }
+            catch (Exception ex) { Logger.Log("AppOrchestrator", $"waiting for the previous session's teardown failed: {ex}"); }
+        }
         await _pipelineGate.WaitAsync();
         Logger.Log("AppOrchestrator", "OnSessionStarted: gate acquired");
         try
@@ -668,13 +811,29 @@ public sealed class AppOrchestrator : IDisposable
                 if (_activeTarget != AppTarget.BigPicture)
                 {
                     Logger.Log("AppOrchestrator", "OnSessionStarted: launching Steam");
-                    await _launcher.LaunchSteamAsync(CancellationToken.None);
+                    if (!await _launcher.LaunchSteamAsync(CancellationToken.None))
+                    {
+                        // No Steam install path in the registry and no running Steam: a 30s wait for a
+                        // Big Picture window that can never appear would just leave the Switch on a
+                        // black screen. End the session so it returns to its menu.
+                        Logger.Log("AppOrchestrator", "OnSessionStarted: Steam was not found (no registry install path) - ending the session");
+                        _session.ForceDisconnect();
+                        return;
+                    }
                     Logger.Log("AppOrchestrator", "OnSessionStarted: LaunchSteamAsync returned");
                 }
                 else
                 {
                     // Steam's still running from a previous session but Big Picture was exited on
-                    // disconnect (see OnSessionStopped) - just re-open it instead of a full relaunch.
+                    // disconnect (see OnSessionStopped) - make sure Steam itself is still up (it can
+                    // have been closed by the user), then re-open Big Picture instead of a full
+                    // relaunch.
+                    if (!await _launcher.EnsureSteamRunningAsync(CancellationToken.None))
+                    {
+                        Logger.Log("AppOrchestrator", "OnSessionStarted: Steam is not running and could not be started - ending the session");
+                        _session.ForceDisconnect();
+                        return;
+                    }
                     _launcher.OpenBigPicture();
                 }
                 _activeTarget = AppTarget.BigPicture;
@@ -695,8 +854,9 @@ public sealed class AppOrchestrator : IDisposable
                     var launched = await _shadLauncher.LaunchOrFocusAsync(_config.ShadPs4ExePath, titleId: null, CancellationToken.None);
                     if (!launched)
                     {
-                        Logger.Log("AppOrchestrator", "OnSessionStarted: shadPS4 not configured/found");
+                        Logger.Log("AppOrchestrator", "OnSessionStarted: shadPS4 is not configured or its exe was not found - ending the session");
                         ShadPs4NotConfigured?.Invoke();
+                        _session.ForceDisconnect();
                         return;
                     }
                 }
@@ -712,7 +872,15 @@ public sealed class AppOrchestrator : IDisposable
 
             Logger.Log("AppOrchestrator", $"OnSessionStarted: WaitForWindowAsync returned hwnd={hwnd}");
 
-            if (hwnd == IntPtr.Zero && target != AppTarget.Library) return; // window never appeared; nothing to capture
+            if (hwnd == IntPtr.Zero && target != AppTarget.Library)
+            {
+                // Window never appeared (Steam/shadPS4 launched but no window within 30s): there is
+                // nothing to capture, so end the session instead of leaving the Switch on a black
+                // screen until it times out on its own.
+                Logger.Log("AppOrchestrator", $"OnSessionStarted: {target} window did not appear within 30s - ending the session");
+                _session.ForceDisconnect();
+                return;
+            }
 
             if (_pipelineActive)
             {
@@ -720,6 +888,10 @@ public sealed class AppOrchestrator : IDisposable
                 // pipeline is still up (its matching SessionStopped hasn't arrived yet, or already
                 // came and went without us tearing anything down because it raced this call) -
                 // nothing new to do, the existing capture/encoders are still perfectly valid.
+                // Deliberately NOT ForceDisconnect here (unlike the failure exits above): the Switch
+                // is already receiving a working stream, so dropping it would break the rapid-
+                // reconnect handling this branch exists for.
+                Logger.Log("AppOrchestrator", "OnSessionStarted: pipeline is already active - keeping the existing capture/encoders (no relaunch)");
                 return;
             }
 
@@ -765,6 +937,16 @@ public sealed class AppOrchestrator : IDisposable
             _adaptiveBitrate.Start(_config.BitrateKbps);
             SendDebugInfo();
 
+            // Session summary - one line with everything needed to reproduce a report ("what was
+            // actually running") without digging through the per-tick diagnostics.
+            _sessionStopwatch.Restart();
+            var summaryEntry = target == AppTarget.Library ? _libraryEntry?.Name ?? "-" : "-";
+            var summarySize = _videoEncoder.ActiveSize ?? CurrentStreamSize();
+            Logger.Log("AppOrchestrator",
+                $"session start: target={target}, entry={summaryEntry}, encoder={_videoEncoder.ActiveEncoder?.ToString() ?? "-"}, " +
+                $"codec={_videoEncoder.ActiveCodec?.ToString() ?? "-"}, size={summarySize.Width}x{summarySize.Height}, " +
+                $"fps={_config.Fps}, bitrate={_config.BitrateKbps}");
+
             // Captures whatever is currently playing on the first user's real default audio
             // device directly via WASAPI loopback - see AudioCaptureSender.
             RestartAudioEncoder("session started");
@@ -787,10 +969,19 @@ public sealed class AppOrchestrator : IDisposable
                 _libraryWatcher = new System.Threading.Timer(
                     _ => OnLibraryWatcherTick(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
             }
+            else
+            {
+                // shadPS4: the stall watchdog + process-liveness check it previously had neither of.
+                _shadWatcher = new System.Threading.Timer(
+                    _ => OnShadWatcherTick(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+            }
         }
         catch (Exception ex)
         {
-            Logger.Log("AppOrchestrator", $"session start failed: {ex}");
+            Logger.Log("AppOrchestrator", $"session start failed for target={firstPacket.AppTarget}: {ex}");
+            // A failed start is a failed session: end it so the Switch returns to its menu instead
+            // of waiting on a stream that will never come.
+            _session.ForceDisconnect();
         }
         finally
         {
@@ -860,7 +1051,7 @@ public sealed class AppOrchestrator : IDisposable
     {
         _ = Task.Run(async () =>
         {
-            await _pipelineGate.WaitAsync();
+            if (!await TryEnterPipelineGateAsync()) return;
             try
             {
                 if (!_pipelineActive) return;
@@ -882,7 +1073,7 @@ public sealed class AppOrchestrator : IDisposable
         _ = Task.Run(async () =>
         {
             await Task.Delay(TimeSpan.FromSeconds(3));
-            await _pipelineGate.WaitAsync();
+            if (!await TryEnterPipelineGateAsync()) return;
             try
             {
                 if (!_pipelineActive) return;
@@ -995,7 +1186,12 @@ public sealed class AppOrchestrator : IDisposable
 
     private void OnContentWindowWatcherTick()
     {
-        if (!_pipelineGate.Wait(0)) return; // a start/stop is in progress this tick; try again next tick
+        // A timer callback must never throw - Dispose can race it. ObjectDisposedException is that
+        // race (the gate is gone); a busy gate is just "a start/stop is in progress this tick".
+        bool entered;
+        try { entered = _pipelineGate.Wait(0); }
+        catch (ObjectDisposedException) { return; }
+        if (!entered) return;
         try
         {
             if (!_pipelineActive) return;
@@ -1159,7 +1355,10 @@ public sealed class AppOrchestrator : IDisposable
     /// </summary>
     private void OnLibraryWatcherTick()
     {
-        if (!_pipelineGate.Wait(0)) return;
+        bool entered;
+        try { entered = _pipelineGate.Wait(0); }
+        catch (ObjectDisposedException) { return; }
+        if (!entered) return;
         try
         {
             if (!_pipelineActive || _libraryGame is not { } game) return;
@@ -1230,79 +1429,181 @@ public sealed class AppOrchestrator : IDisposable
         }
     }
 
-    private void OnSessionStopped()
+    // A launcher-style process can exit a moment before its window disappears, so a single "gone"
+    // tick isn't trusted (mirrors LibraryDeadTicksBeforeExit).
+    private const int ShadDeadTicksBeforeExit = 3;
+
+    /// <summary>
+    /// shadPS4 sessions' 1s watcher - the missing equivalent of the Big Picture/library watchers.
+    /// It covers the two things those targets already get but shadPS4 had none of:
+    /// a video stall watchdog (a hung capture would otherwise stream a frozen picture for the rest
+    /// of the session) and process-liveness (shadPS4 has no persistent background process, so the
+    /// process disappearing means the player's app is gone - end the session instead of streaming
+    /// the bare desktop).
+    /// </summary>
+    private void OnShadWatcherTick()
     {
-        _pipelineGate.Wait();
+        bool entered;
+        try { entered = _pipelineGate.Wait(0); }
+        catch (ObjectDisposedException) { return; }
+        if (!entered) return;
         try
         {
-            _contentWindowWatcher?.Dispose();
-            _contentWindowWatcher = null;
-            _libraryWatcher?.Dispose();
-            _libraryWatcher = null;
+            if (!_pipelineActive || _activeTarget != AppTarget.ShadPs4) return;
 
-            _adaptiveBitrate.Stop();
-            lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
-            _videoEncoder?.Stop();
-            _audioEncoder?.Stop();
-            _gamepads.DisconnectAll();
-            TimerResolution.Release();
-            try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Normal; } catch { /* best-effort */ }
+            if (_videoEncoder is { } video && video.IsStalled(TimeSpan.FromSeconds(5)))
+                RestartVideoEncoder("no encode progress for 5s");
 
-            _videoEncoder = null;
-            _audioEncoder = null;
-            _pipelineActive = false;
-            _lastActiveWasGame = null;
-            _trackedGame = null;
-            _gameWasRunning = false;
-            ConnectionChanged?.Invoke();
-
-            // Nothing is hidden anymore - Big Picture/shadPS4 (or a game) sitting idle on the real
-            // screen once nobody is connected would be a visible nuisance to the first user. Steam
-            // itself stays running (see LaunchSteamAsync) so the next connect can jump straight
-            // back in - shadPS4 has no equivalent persistent background process, so its window is
-            // simply closed outright (see ShadPs4Launcher.Close).
-            if (_activeTarget == AppTarget.BigPicture)
+            if (!_shadLauncher.IsRunning(_config.ShadPs4ExePath))
             {
-                _launcher.CloseActiveGame();
-                _launcher.ExitBigPicture();
+                if (++_shadDeadTicks < ShadDeadTicksBeforeExit) return;
+                Logger.Log("AppOrchestrator", "shadPS4 process exited - ending the session");
+                _session.ForceDisconnect();
+                return;
             }
-            else if (_activeTarget == AppTarget.Library)
-            {
-                // Same "the player left, close what they were playing" treatment as Big Picture games.
-                // Steam games are closed through Steam's own process family as well, in case the
-                // game relaunched itself outside the tracked tree.
-                if (_session.LastStopWasDropout && _libraryGame is { } kept && kept.IsAlive() && _libraryEntry is { } keptEntry)
-                {
-                    KeepGame(kept, keptEntry);
-                }
-                else
-                {
-                    if (_libraryEntry?.Type == GameEntryType.Steam) _launcher.CloseActiveGame();
-                    _libraryGame?.CloseFamily(TimeSpan.FromSeconds(3));
-                }
-                _libraryGame = null;
-                _libraryEntry = null;
-                _libraryWindow = IntPtr.Zero;
-                _touch.TargetWindow = IntPtr.Zero;
-                _activeTarget = null;
-            }
-            else if (_activeTarget == AppTarget.ShadPs4)
-            {
-                _shadLauncher.Close(_config.ShadPs4ExePath);
-                // Unlike Big Picture (Steam itself keeps running, so _activeTarget staying
-                // BigPicture correctly means "just OpenBigPicture(), don't relaunch Steam" on the
-                // next connect), shadPS4 has no persistent background process - it's now fully
-                // closed. Leaving _activeTarget at ShadPs4 here made the next OnSessionStarted take
-                // the "already active" branch and just Focus() a window that no longer exists,
-                // which silently does nothing and left WaitForWindowAsync timing out 30s later
-                // without ever actually relaunching shadPS4 - confirmed live via SolarNX.log.
-                _activeTarget = null;
-            }
+            _shadDeadTicks = 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("AppOrchestrator", $"shadPS4 watcher tick failed: {ex}");
         }
         finally
         {
             _pipelineGate.Release();
         }
+    }
+
+    // OnSessionStopped runs on the session controller's network thread. Its whole body used to run
+    // synchronously under a blocking _pipelineGate.Wait() - which blocked that network thread for as
+    // long as a concurrently running OnSessionStarted held the gate, and that one can legitimately
+    // hold it for 30-90s (waiting for the Steam/shadPS4 window, whose waits time out at 30s). A stop
+    // must not starve the HID read loop that raised it: with that thread parked here, not even the
+    // NEXT connection's packets would be read once it reconnects, its 3s HidIdleTimeout would fire
+    // while the gate was still held, and the whole reconnect cycle fell apart.
+    //
+    // So the teardown runs as fire-and-forget (the project's `_ = Task.Run` pattern, own try/catch -
+    // a failure is logged, never escapes through the event handler). The gate is kept exactly as
+    // before: stop and start still serialize against each other the same way. What DOES change is
+    // that the network thread returns before the teardown completes; the stop->start ORDER is kept
+    // deterministic by OnSessionStarted awaiting _lastStopTeardown before it queues on the gate -
+    // without that, a fresh session's start could theoretically barge ahead of the previous
+    // session's stop and then be torn down by it.
+    //
+    // Analysis of what must stay synchronous before returning: nothing. Everything in the body
+    // either disposes hardware/child processes (must happen under the gate, and must NOT happen on
+    // the network thread) or resets state / raises ConnectionChanged - which subscribers already
+    // treat as arriving on a thread-pool thread (they marshal via Dispatcher.BeginInvoke), and
+    // which must not race the gated region anyway. Returning early only means the network thread
+    // gets to its 1s reconnect delay sooner; the reconnect's OnSessionStarted waits for the pending
+    // teardown before touching the gate.
+    private Task? _lastStopTeardown;
+    private readonly object _stopTeardownLock = new();
+
+    private void OnSessionStopped()
+    {
+        // Session summary before the teardown clears _activeTarget: how long the session ran, why it
+        // ended, and which app we are about to close. Stopwatch-based duration (see OnSessionStarted).
+        var sessionDuration = _sessionStopwatch.IsRunning ? _sessionStopwatch.Elapsed : TimeSpan.Zero;
+        _sessionStopwatch.Stop();
+        var stopReason = _session.LastStopWasDropout ? "link dropped" : "client disconnected";
+        Logger.Log("AppOrchestrator",
+            $"session stop: duration={sessionDuration.TotalSeconds:0.0}s, reason={stopReason}, closed={_activeTarget?.ToString() ?? "none"}");
+
+        // Release any held touch contact before the rest of the teardown. This is a fast,
+        // lock-and-enqueue operation (the actual stdin write happens on TouchInjector's writer
+        // thread), so it is safe to do synchronously here on the network thread - and doing it
+        // first means the "finger" can't stay stuck on Windows while the slower teardown runs.
+        _touch.Release();
+
+        var teardown = Task.Run(async () =>
+        {
+            try
+            {
+                // duringShutdown: the teardown must still run when Dispose set _shuttingDown just
+                // before queueing it; it only bails if the gate itself was already disposed.
+                if (!await TryEnterPipelineGateAsync(duringShutdown: true)) return;
+                try
+                {
+                    _contentWindowWatcher?.Dispose();
+                    _contentWindowWatcher = null;
+                    _libraryWatcher?.Dispose();
+                    _libraryWatcher = null;
+                    _shadWatcher?.Dispose();
+                    _shadWatcher = null;
+
+                    _adaptiveBitrate.Stop();
+                    lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
+                    _videoEncoder?.Stop();
+                    _audioEncoder?.Stop();
+                    _gamepads.DisconnectAll();
+                    TimerResolution.Release();
+                    try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Normal; } catch { /* best-effort */ }
+
+                    _videoEncoder = null;
+                    _audioEncoder = null;
+                    _pipelineActive = false;
+                    _lastActiveWasGame = null;
+                    _trackedGame = null;
+                    _gameWasRunning = false;
+                    _shadDeadTicks = 0;
+                    ConnectionChanged?.Invoke();
+
+                    // Nothing is hidden anymore - Big Picture/shadPS4 (or a game) sitting idle on the real
+                    // screen once nobody is connected would be a visible nuisance to the first user. Steam
+                    // itself stays running (see LaunchSteamAsync) so the next connect can jump straight
+                    // back in - shadPS4 has no equivalent persistent background process, so its window is
+                    // simply closed outright (see ShadPs4Launcher.Close).
+                    if (_activeTarget == AppTarget.BigPicture)
+                    {
+                        _launcher.CloseActiveGame();
+                        _launcher.ExitBigPicture();
+                    }
+                    else if (_activeTarget == AppTarget.Library)
+                    {
+                        // Same "the player left, close what they were playing" treatment as Big Picture games.
+                        // Steam games are closed through Steam's own process family as well, in case the
+                        // game relaunched itself outside the tracked tree.
+                        if (_session.LastStopWasDropout && _libraryGame is { } kept && kept.IsAlive() && _libraryEntry is { } keptEntry)
+                        {
+                            KeepGame(kept, keptEntry);
+                        }
+                        else
+                        {
+                            if (_libraryEntry?.Type == GameEntryType.Steam) _launcher.CloseActiveGame();
+                            _libraryGame?.CloseFamily(TimeSpan.FromSeconds(3));
+                        }
+                        _libraryGame = null;
+                        _libraryEntry = null;
+                        _libraryWindow = IntPtr.Zero;
+                        _touch.TargetWindow = IntPtr.Zero;
+                        _activeTarget = null;
+                    }
+                    else if (_activeTarget == AppTarget.ShadPs4)
+                    {
+                        _shadLauncher.Close(_config.ShadPs4ExePath);
+                        // Unlike Big Picture (Steam itself keeps running, so _activeTarget staying
+                        // BigPicture correctly means "just OpenBigPicture(), don't relaunch Steam" on the
+                        // next connect), shadPS4 has no persistent background process - it's now fully
+                        // closed. Leaving _activeTarget at ShadPs4 here made the next OnSessionStarted take
+                        // the "already active" branch and just Focus() a window that no longer exists,
+                        // which silently does nothing and left WaitForWindowAsync timing out 30s later
+                        // without ever actually relaunching shadPS4 - confirmed live via SolarNX.log.
+                        _activeTarget = null;
+                    }
+                }
+                finally
+                {
+                    _pipelineGate.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                // Same contract as the other fire-and-forget blocks (RequestAdaptiveRestart,
+                // RestartBigPictureAfterGameClosed): the teardown never throws out of its task.
+                Logger.Log("AppOrchestrator", $"session stop teardown failed: {ex}");
+            }
+        });
+        lock (_stopTeardownLock) _lastStopTeardown = teardown;
     }
 
     // Caller holds _pipelineGate.
@@ -1314,14 +1615,30 @@ public sealed class AppOrchestrator : IDisposable
         Logger.Log("AppOrchestrator", $"the link dropped - keeping '{entry.Name}' running for {DropoutGameGrace.TotalSeconds:0}s in case the Switch comes back");
         _keptGameTimer = new System.Threading.Timer(_ =>
         {
-            _pipelineGate.Wait();
+            // Blocking Wait on a timer thread is fine here: the callback fires at most once,
+            // minutes after the session died, and nothing realtime depends on it. What is NOT
+            // fine is an exception escaping a System.Threading.Timer callback - that kills the
+            // whole process, and during shutdown the gate (or its wait) can be disposed right
+            // under this callback (DisposeAsync tears the orchestrator down without waiting for
+            // this timer). So the whole body is guarded: ObjectDisposedException IS the shutdown
+            // racing the timer - swallow it; anything else is logged and swallowed the same way
+            // (a timer callback must never throw, and the next dropout creates a fresh one).
             try
             {
-                if (ReferenceEquals(_keptGame, game)) CloseKeptGame("the Switch did not come back");
+                _pipelineGate.Wait();
+                try
+                {
+                    if (ReferenceEquals(_keptGame, game)) CloseKeptGame("the Switch did not come back");
+                }
+                finally
+                {
+                    _pipelineGate.Release();
+                }
             }
-            finally
+            catch (ObjectDisposedException) { /* shutdown raced the timer - nothing left to keep */ }
+            catch (Exception ex)
             {
-                _pipelineGate.Release();
+                Logger.Log("AppOrchestrator", $"kept-game timer failed: {ex}");
             }
         }, null, DropoutGameGrace, Timeout.InfiniteTimeSpan);
     }
@@ -1379,7 +1696,20 @@ public sealed class AppOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
-            Logger.Log("AppOrchestrator", $"gamepad apply failed: {ex}");
+            // Per-packet hot path: throttle to one line per 5s (a broken ViGEmBus used to log
+            // hundreds of identical lines a second). The suppressed count is folded into the line.
+            var now = DateTime.UtcNow;
+            if (now - _lastGamepadErrorLogUtc >= GamepadErrorLogInterval)
+            {
+                var suppressed = _suppressedGamepadErrors;
+                _suppressedGamepadErrors = 0;
+                _lastGamepadErrorLogUtc = now;
+                Logger.Log("AppOrchestrator", $"gamepad apply failed ({suppressed} more suppressed in the last {GamepadErrorLogInterval.TotalSeconds:0}s): {ex}");
+            }
+            else
+            {
+                _suppressedGamepadErrors++;
+            }
         }
 
         try
@@ -1402,21 +1732,89 @@ public sealed class AppOrchestrator : IDisposable
         {
             Logger.Log("AppOrchestrator", $"adaptive bitrate telemetry update failed: {ex}");
         }
+
+        try
+        {
+            // Adaptive FEC lives on the sender (Wi-Fi only); it needs the same client counters but
+            // runs independently of Config.AdaptiveBitrate.
+            _videoEncoder?.OnClientTelemetry(packet.VideoRecoveredPacketCount, packet.VideoLostFrameCount);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("AppOrchestrator", $"adaptive FEC telemetry update failed: {ex}");
+        }
     }
 
     public void Dispose()
     {
+        // Idempotent: both the tray's Exit and app.Exit call this.
+        if (_disposed) return;
+        _disposed = true;
+        // Set before any teardown work: the fire-and-forget restart blocks check it (via
+        // TryEnterPipelineGateAsync) so one queued a moment ago can't restart an encoder while we
+        // are tearing everything down.
+        _shuttingDown = true;
         IsArmed = false;
-        _session.DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+        // Stop the timers first so no new ticks pile up on the gate while we wait. A callback that
+        // is already running is handled by its own ObjectDisposedException guard.
+        try { _contentWindowWatcher?.Dispose(); } catch { /* best-effort */ }
+        _contentWindowWatcher = null;
+        try { _libraryWatcher?.Dispose(); } catch { /* best-effort */ }
+        _libraryWatcher = null;
+        try { _shadWatcher?.Dispose(); } catch { /* best-effort */ }
+        _shadWatcher = null;
+        try { _keptGameTimer?.Dispose(); } catch { /* best-effort */ }
+        _keptGameTimer = null;
+        try { _switchUpdateTimer?.Stop(); } catch { /* best-effort */ }
+
+        try { _session.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        catch (Exception ex) { Logger.Log("AppOrchestrator", $"session dispose failed: {ex.Message}"); }
         OnSessionStopped();
-        _pipelineGate.Wait();
-        try { CloseKeptGame("SolarNX is closing"); }
-        finally { _pipelineGate.Release(); }
+
+        // The stop teardown now runs as a background task (see OnSessionStopped) - Dispose has to
+        // wait it out, or the services disposed below (_gamepads, _libraryPusher, ...) could be used
+        // by the teardown after we've released them. Engineering diary: this wait is BOUNDED now.
+        // The old GetResult() could hang the exit forever if the teardown was stuck (a child process
+        // not dying, a socket refusing to close). 4s for the teardown + 1s for the final gate is the
+        // ~5s shutdown budget; if a bound is hit the rest is skipped and logged rather than freezing
+        // the tray exit.
+        Task? teardown;
+        lock (_stopTeardownLock) teardown = _lastStopTeardown;
+        try
+        {
+            if (teardown is not null && !teardown.Wait(TimeSpan.FromSeconds(4)))
+                Logger.Log("AppOrchestrator", "Dispose: session teardown still running after 4s - continuing with shutdown");
+        }
+        catch (Exception ex) { Logger.Log("AppOrchestrator", $"Dispose: waiting for the session teardown failed: {ex.Message}"); }
+
+        var entered = false;
+        try { entered = _pipelineGate.Wait(TimeSpan.FromSeconds(1)); }
+        catch (ObjectDisposedException) { /* gate gone - nothing left to close under it */ }
+        if (entered)
+        {
+            try { CloseKeptGame("SolarNX is closing"); }
+            finally { _pipelineGate.Release(); }
+        }
+        else
+        {
+            Logger.Log("AppOrchestrator", "Dispose: pipeline gate still busy after 1s - skipping the final kept-game close");
+        }
+
         _gamepads.Dispose();
+        // OnSessionStopped above already released touch, but do it again explicitly right before
+        // Dispose so a contact can never survive into teardown (Release is idempotent).
+        _touch.Release();
         _touch.Dispose();
         _adaptiveBitrate.Dispose();
         _libraryPusher.Dispose();
         Updates.Dispose();
-        _pipelineGate.Dispose();
+        _switchUpdater.Dispose();
+        _switchConsole.Dispose();
+        // Deliberately NOT _pipelineGate.Dispose(): a timer/Task.Run callback that was already in
+        // flight when Dispose ran may still be waiting on (or holding) it, and disposing the gate
+        // would turn its Release() into an ObjectDisposedException. A SemaphoreSlim without a
+        // WaitHandle is just managed state, so letting the GC reclaim it is safe - and all callers
+        // are still guarded against ODE anyway.
     }
 }

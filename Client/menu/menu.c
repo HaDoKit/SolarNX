@@ -595,6 +595,26 @@ static bool runLibraryScreen(MenuContext *context, StarSystem *starSystem, PadSt
     return false;
 }
 
+#ifdef SOLARNX_TEST_AUTOPICK
+// --- Testing-build auto-pick (Makefile: TEST_AUTOPIICK=1) ---
+
+// Armed by main.c via menuRequestSteamForTest() right after initNetwork() - the pick itself runs
+// in the frame check inside runAppSelectMenu below. Main thread throughout: main.c sets these on
+// the very thread that then runs runAppSelectMenu(), so no locking is involved.
+static bool s_testAutoPickArmed = false;
+static u64 s_testAutoPickStartTick = 0;
+static bool s_testAutoPickFired = false; // one pick (and one log line) per process
+
+void menuRequestSteamForTest(void)
+{
+    // Only arms the request and marks the >=5s grace period start (initNetwork just finished -
+    // as close to app start as main.c gets). The menu's own frame loop below turns it into the
+    // same pick an A press on the Steam tile performs.
+    s_testAutoPickArmed = true;
+    s_testAutoPickStartTick = armGetSystemTick();
+}
+#endif
+
 SolarNxAppTarget runAppSelectMenu(MenuContext *context, StarSystem *starSystem)
 {
     // padConfigureInput must run before any padInitialize/padUpdate call. On first start this menu
@@ -620,6 +640,33 @@ SolarNxAppTarget runAppSelectMenu(MenuContext *context, StarSystem *starSystem)
     while (!picked && appMainLoop())
     {
         refreshMenuLibrary(context, &lib);
+
+#ifdef SOLARNX_TEST_AUTOPICK
+        // Testing-build auto-pick (see menuRequestSteamForTest above): the emulator's guest input
+        // can't reliably press A, so while armed, do the first tile's (Steam / Big Picture) pick
+        // here instead. Checked per frame and cheap. Fires when (a) the menu is the screen on -
+        // true just by being inside this loop, (b) the >=5s grace period since the arm has run
+        // out, and (c) the host has made contact. For (c) controlPeerReady() can't serve: it only
+        // comes true inside a running HID session (controlSessionReset), which the menu never has
+        // - while controlGetPcVersion() is exactly what drawButtonLayoutHint() already polls
+        // every frame to show the PC's version: the PC announces itself over the library channel
+        // (library.c) in Wi-Fi mode or in the Internet Welcome (transport.c), so a known version
+        // means the host dialed in. !controlPcIncompatible() copies the guard the real A press
+        // runs just below. Firing reaches the same inputSetAppTarget() epilogue as a manual pick.
+        if (s_testAutoPickArmed && !s_testAutoPickFired
+            && armTicksToNs(armGetSystemTick() - s_testAutoPickStartTick) >= 5000000000ULL)
+        {
+            PcVersion pc;
+            if (controlGetPcVersion(&pc) && !controlPcIncompatible())
+            {
+                logWrite("menu", "test auto-pick: selecting Steam target");
+                s_testAutoPickFired = true;
+                chosen = SolarNxAppTarget_BigPicture;
+                picked = true;
+                continue;
+            }
+        }
+#endif
 
         padUpdate(&menuPad);
         u64 down = padGetButtonsDown(&menuPad);

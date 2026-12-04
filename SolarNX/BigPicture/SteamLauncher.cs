@@ -19,18 +19,30 @@ public sealed class SteamLauncher
     // is a reliable match.
     private static readonly string[] CandidateClassNames = { "SDL_app", "vguiPopupWindow" };
 
+    /// <summary>Debug mode: log the per-tick content-window diagnostic and the display-affinity line
+    /// on every tick. Off (the normal case) they only log when the picked hwnd/pid actually changes -
+    /// the old per-second lines filled SolarNX.log with the same "Big Picture is still best" row.</summary>
+    public bool DebugLog { get; set; }
+
+    private IntPtr _lastLoggedContentWindow;
+    private int _lastLoggedContentPid;
+
     /// <summary>
     /// Launches Steam if it isn't already running, then opens Big Picture. Deliberately does NOT
     /// shut down an already-running Steam first - a session's end only closes the game that was
     /// running and exits Big Picture (see CloseActiveGame/ExitBigPicture), leaving Steam itself
     /// running so the next connect can jump straight back into Big Picture without a relaunch.
     /// </summary>
-    public async Task LaunchSteamAsync(CancellationToken ct)
+    /// <returns>False when Steam's install path is not in the registry and no running Steam could
+    /// be found - the caller ends the session instead of waiting 30s for a Big Picture window that
+    /// can never appear.</returns>
+    public async Task<bool> LaunchSteamAsync(CancellationToken ct)
     {
-        if (!await EnsureSteamRunningAsync(ct)) return;
+        if (!await EnsureSteamRunningAsync(ct)) return false;
 
         OpenBigPicture();
         Logger.Log("SteamLauncher", "LaunchSteamAsync: OpenBigPicture invoked, returning");
+        return true;
     }
 
     /// <summary>Starts Steam (silently, no Big Picture) if it isn't running, and gives it time to reach
@@ -38,7 +50,17 @@ public sealed class SteamLauncher
     /// used by library entries of type Steam, which go straight to steam://rungameid.</summary>
     public async Task<bool> EnsureSteamRunningAsync(CancellationToken ct)
     {
-        if (Process.GetProcessesByName("steam").Length > 0) return true;
+        var running = Process.GetProcessesByName("steam");
+        try
+        {
+            if (running.Length > 0) return true;
+        }
+        finally
+        {
+            // Process objects own a native handle - release them instead of leaking one per call
+            // (this runs on every Big Picture session start/reconnect).
+            foreach (var process in running) process.Dispose();
+        }
 
         var steamExe = GetSteamExePath();
         Logger.Log("SteamLauncher", $"EnsureSteamRunningAsync: steamExe={steamExe ?? "(null)"}");
@@ -162,10 +184,31 @@ public sealed class SteamLauncher
             // memory-read handle to what is usually a game process). Null (access denied, process
             // exited mid-query) falls through to the ancestry check rather than bailing.
             var exePath = ProcessImagePath.TryGet(process.Id);
-            if (exePath is not null && exePath.StartsWith(steamInstallDir, StringComparison.OrdinalIgnoreCase)) return true;
+            if (exePath is not null && IsUnderDirectory(exePath, steamInstallDir)) return true;
         }
 
         return IsDescendantOfSteam(process.Id, parentPidMap, steamRootPids);
+    }
+
+    /// <summary>True when <paramref name="exePath"/> really lives under <paramref name="directory"/>.
+    /// Engineering diary: the old raw StartsWith(steamInstallDir) also matched a sibling whose name
+    /// merely shared the prefix - e.g. C:\SteamVR\... or C:\SteamLibrary\... when the install is
+    /// C:\Steam - so an unrelated VR/runtime process could be treated as Steam family (and, worse,
+    /// closed by CloseActiveGame). Both sides are full-pathed and the directory gets a trailing
+    /// separator before the comparison.</summary>
+    private static bool IsUnderDirectory(string exePath, string directory)
+    {
+        try
+        {
+            var dir = Path.GetFullPath(directory);
+            if (!dir.EndsWith(Path.DirectorySeparatorChar)) dir += Path.DirectorySeparatorChar;
+            var exe = Path.GetFullPath(exePath);
+            return exe.StartsWith(dir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false; // malformed path - not provably under the Steam install
+        }
     }
 
     /// <summary>Walks the process's ancestor chain (via a pid-&gt;parent-pid map built in one WMI
@@ -193,9 +236,14 @@ public sealed class SteamLauncher
         var ids = new HashSet<int>();
         foreach (var name in SteamProcessNames)
         {
-            foreach (var process in Process.GetProcessesByName(name))
+            var processes = Process.GetProcessesByName(name);
+            try
             {
-                ids.Add(process.Id);
+                foreach (var process in processes) ids.Add(process.Id);
+            }
+            finally
+            {
+                foreach (var process in processes) process.Dispose();
             }
         }
         return ids;
@@ -271,7 +319,8 @@ public sealed class SteamLauncher
             GetWindowThreadProcessId(hWnd, out var ownerPid);
             try
             {
-                var process = Process.GetProcessById((int)ownerPid);
+                // Disposed: Process owns a native handle and this callback runs per window per tick.
+                using var process = Process.GetProcessById((int)ownerPid);
                 if (!IsSteamFamilyProcess(process, steamInstallDir, parentPidMap, steamRootPids)) return true;
             }
             catch (ArgumentException) { return true; /* process exited between EnumWindows and this check */ }
@@ -289,25 +338,46 @@ public sealed class SteamLauncher
 
         LastActiveContentWindow = best;
         LastActiveContentProcessId = 0;
-        if (best == IntPtr.Zero) return null;
+        if (best == IntPtr.Zero)
+        {
+            // Forget the last logged pick so the next real window logs as a change again.
+            _lastLoggedContentWindow = IntPtr.Zero;
+            _lastLoggedContentPid = 0;
+            return null;
+        }
 
         GetWindowThreadProcessId(best, out var bestOwnerPid);
         LastActiveContentProcessId = (int)bestOwnerPid;
         try
         {
-            var ownerProcess = Process.GetProcessById((int)bestOwnerPid);
+            using var ownerProcess = Process.GetProcessById((int)bestOwnerPid);
             var isGame = Array.IndexOf(SteamProcessNames, ownerProcess.ProcessName) < 0;
 
-            // Diagnostic: logs what this heuristic picks every tick alongside real OS foreground,
-            // to catch "best" flipping back to Big Picture while a game is running.
-            var classNameSb = new StringBuilder(64);
-            GetClassName(best, classNameSb, classNameSb.Capacity);
-            var realForeground = GetForegroundWindow();
-            GetWindowThreadProcessId(realForeground, out var realForegroundPid);
-            string realForegroundProcessName;
-            try { realForegroundProcessName = Process.GetProcessById((int)realForegroundPid).ProcessName; }
-            catch { realForegroundProcessName = "?"; }
-            Logger.Log("SteamLauncher", $"tick: best=0x{best:X} class={classNameSb} process={ownerProcess.ProcessName} isGame={isGame} | realForeground=0x{realForeground:X} process={realForegroundProcessName}");
+            // Engineering diary: these two diagnostics used to log every second for the whole
+            // session ("tick: best=..." and the affinity line), which drowned SolarNX.log. They now
+            // only log when the picked hwnd/pid actually changes, or in DebugMode - the transitions
+            // (Big Picture <-> game) are the only thing worth reading in the normal case.
+            var changed = best != _lastLoggedContentWindow || (int)bestOwnerPid != _lastLoggedContentPid;
+            if (DebugLog || changed)
+            {
+                _lastLoggedContentWindow = best;
+                _lastLoggedContentPid = (int)bestOwnerPid;
+
+                // Diagnostic: logs what this heuristic picks alongside real OS foreground, to catch
+                // "best" flipping back to Big Picture while a game is running.
+                var classNameSb = new StringBuilder(64);
+                GetClassName(best, classNameSb, classNameSb.Capacity);
+                var realForeground = GetForegroundWindow();
+                GetWindowThreadProcessId(realForeground, out var realForegroundPid);
+                string realForegroundProcessName;
+                try
+                {
+                    using var realForegroundProcess = Process.GetProcessById((int)realForegroundPid);
+                    realForegroundProcessName = realForegroundProcess.ProcessName;
+                }
+                catch { realForegroundProcessName = "?"; }
+                Logger.Log("SteamLauncher", $"tick: best=0x{best:X} class={classNameSb} process={ownerProcess.ProcessName} isGame={isGame} | realForeground=0x{realForeground:X} process={realForegroundProcessName}");
+            }
 
             // FullscreenOptimizationFix (auto-setting "Disable fullscreen optimizations" on every
             // detected game exe) used to run here - removed: it did not fix the capture problem it
@@ -315,12 +385,12 @@ public sealed class SteamLauncher
             // before (Windblown went invisible to capture from its next launch on - the flag pushes
             // it into true exclusive fullscreen, which WGC cannot see). Its registry entries were
             // also cleaned out of HKCU\...\AppCompatFlags\Layers.
-            if (isGame)
+            if (isGame && (DebugLog || changed))
             {
                 // Diagnostic: GetWindowDisplayAffinity reports whether the window itself asked
                 // Windows to exclude it from any capture API - WDA_EXCLUDEFROMCAPTURE (0x11). If a
                 // game sets this, gfxcapture (or any other capture method) cannot see it at all -
-                // no software fix on this end is possible. Logged once per detected exe.
+                // no software fix on this end is possible. Logged when the game window changes.
                 if (GetWindowDisplayAffinity(best, out var affinity))
                 {
                     Logger.Log("SteamLauncher", $"game window display affinity for {ownerProcess.ProcessName} (hwnd={best}): {affinity} ({(affinity == WDA_EXCLUDEFROMCAPTURE ? "EXCLUDED FROM CAPTURE" : "capturable")})");
@@ -365,6 +435,11 @@ public sealed class SteamLauncher
             {
                 // process already exited, access denied (different integrity level/bitness), or
                 // similar - nothing more we can safely do for this one, move on to the next.
+            }
+            finally
+            {
+                // GetProcesses() hands out one Process (and one native handle) per running process.
+                process.Dispose();
             }
         }
     }

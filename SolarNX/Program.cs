@@ -27,6 +27,23 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
 
+        // Engineering diary: without these three, a crash leaves nothing in SolarNX.log - the
+        // logger is buffered (Log only enqueues, a background task writes every 250ms), so the
+        // process dying takes the last lines with it. The AppDomain hook catches anything on a
+        // non-UI thread; the task hook catches exceptions nobody awaited (a faulted fire-and-forget
+        // Task.Run would otherwise only surface as a silent "unobserved task exception" at GC time,
+        // which is exactly the pattern this codebase uses for its teardown/restart blocks).
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            Logger.Log("Crash", $"unhandled exception: {(e.ExceptionObject as Exception)?.ToString() ?? e.ExceptionObject?.ToString() ?? "(null)"}");
+            Logger.FlushSync(2000);
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            Logger.Log("Crash", $"unobserved task exception: {e.Exception}");
+            e.SetObserved();
+        };
+
         // Hidden switch, not a Config field - the ports section it reveals in Settings is a
         // developer/troubleshooting tool (matching non-default Switch-side ports), not something
         // regular use ever needs, so it doesn't persist and isn't discoverable in the UI itself.
@@ -56,12 +73,32 @@ internal static class Program
         var app = new App();
         app.InitializeComponent();
         app.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+        // Engineering diary: deliberately Handled = false. Swallowing a UI-thread exception would
+        // leave the process running in an unknown state (a half-applied settings change, a dead
+        // pipeline) that is harder to diagnose than a clean crash - the point of this hook is the
+        // log line, not surviving the exception. FlushSync runs first so the cause is on disk even
+        // though the process is about to die.
+        app.DispatcherUnhandledException += (_, e) =>
+        {
+            Logger.Log("Crash", $"dispatcher exception: {e.Exception}");
+            Logger.FlushSync(2000);
+            e.Handled = false;
+        };
         Loc.Apply(config.Language);
 
         var mainWindow = new MainWindow(config, orchestrator, trayIcon, devMode);
 
         var menu = new ContextMenuStrip();
         var openItem = menu.Items.Add(Loc.T("Tray.Open"), null, (_, _) => mainWindow.RestoreFromTray());
+        menu.Items.Add(new ToolStripSeparator());
+        var updateItem = menu.Items.Add(Loc.T("Tray.UpdateSwitch"));
+        updateItem.Click += (_, _) =>
+        {
+            updateItem.Text = Loc.T("Tray.UpdateSwitchBusy");
+            _ = orchestrator.UpdateSwitchAsync().ContinueWith(_ =>
+                mainWindow.Dispatcher.BeginInvoke(() => updateItem.Text = Loc.T("Common.Done")),
+                TaskScheduler.Default);
+        };
         menu.Items.Add(new ToolStripSeparator());
         var exitItem = menu.Items.Add(Loc.T("Tray.Exit"), null, (_, _) =>
         {
@@ -72,10 +109,21 @@ internal static class Program
         Loc.Changed += () =>
         {
             openItem.Text = Loc.T("Tray.Open");
+            updateItem.Text = Loc.T("Tray.UpdateSwitch");
             exitItem.Text = Loc.T("Tray.Exit");
         };
         trayIcon.ContextMenuStrip = menu;
         trayIcon.DoubleClick += (_, _) => mainWindow.RestoreFromTray();
+
+        // Hidden dev/testing switch, same spirit as --dev above - used for headless/background
+        // testing against a Switch emulator: the emulator's homebrew client sits in the app menu,
+        // so there is no UI click to arm the pipeline. --arm does what the Home view's Start
+        // button does, without showing a message box - config is assumed valid (the Start button's
+        // pop-up warning on a broken config is skipped entirely; Arm() itself needs no guarding).
+        if (Array.IndexOf(args, "--arm") >= 0)
+        {
+            mainWindow.Dispatcher.BeginInvoke(() => orchestrator.Arm());
+        }
 
         app.Exit += (_, _) => orchestrator.Dispose();
         // A real Windows logoff/shutdown must actually close the window instead of Hide()-ing it
@@ -83,6 +131,14 @@ internal static class Program
         app.SessionEnding += (_, _) => mainWindow.AllowClose = true;
 
         app.Run(mainWindow);
+
+        // Logger is buffered now: Log() only enqueues, a background task writes every 250ms - which
+        // is fine while running, but the last lines before exit (the final dispose/teardown
+        // entries) would sit in the queue when Main returns and the process dies. This drains them
+        // synchronously, best-effort (never throws, bounded by its own timeout). Only the graceful
+        // path benefits - a crash loses whatever the cadence hasn't flushed yet, which is the price
+        // of never doing file I/O on the realtime threads.
+        Logger.FlushSync();
     }
 
     /// <summary>Best-effort: brings the already-running instance's window to the front by title.

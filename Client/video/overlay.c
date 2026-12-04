@@ -11,6 +11,7 @@
 #include "../common/logger/logger.h"
 #include "../control/control.h"
 #include "../input/input.h"
+#include "../menu/fonts.h"
 #include "../settings/settings.h"
 #include "video.h"
 #include "reassembly.h"
@@ -60,16 +61,30 @@ static bool ensureFont(SDL_Renderer *renderer)
     overlayExit();
 
     TTF_Init();
-    if (R_FAILED(plInitialize(PlServiceType_User)))
+    // Embedded-only mode (testing build, see menu/fonts.c): no pl service at all - on the
+    // firmware-less emulator plInitialize dies inside the emulator before ever returning.
+    // s_plOpen stays false, so overlayExit() keeps skipping the matching plExit.
+    if (!menuFontsEmbeddedOnly())
     {
-        logWrite("overlay", "plInitialize failed - no debug overlay");
+        if (R_FAILED(plInitialize(PlServiceType_User)))
+        {
+            logWrite("overlay", "plInitialize failed - no debug overlay");
+            s_fontFailed = true;
+            return false;
+        }
+        s_plOpen = true;
+    }
+    // menuFontDataLoad picks shared fonts, or the bundled fallback when the testing-build marker
+    // (see menu/fonts.c) is around or the shared fonts come up short - on the firmware-less
+    // emulator a direct pl call would kill the app outright.
+    PlFontData fontData, fontExtData;
+    if (!menuFontDataLoad(&fontData, &fontExtData))
+    {
+        logWrite("overlay", "no font data available - no debug overlay");
         s_fontFailed = true;
+        overlayExit();
         return false;
     }
-    s_plOpen = true;
-    PlFontData fontData, fontExtData;
-    plGetSharedFontByType(&fontData, PlSharedFontType_Standard);
-    plGetSharedFontByType(&fontExtData, PlSharedFontType_NintendoExt);
     s_font = FC_CreateFont();
     if (s_font == NULL || !FC_LoadFont_RW(s_font, renderer,
             SDL_RWFromMem((void *)fontData.address, fontData.size),

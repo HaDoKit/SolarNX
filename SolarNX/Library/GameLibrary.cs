@@ -35,6 +35,12 @@ public sealed class GameLibrary
                 var loaded = JsonSerializer.Deserialize<Stored>(File.ReadAllText(LibraryPath));
                 if (loaded is not null)
                 {
+                    // A hand-edited/broken library.json can carry "Games": null or null entries and
+                    // null Names despite the C# property initializers - normalize before anything
+                    // (Snapshot/Find/push) touches the list, so the app starts with a usable library
+                    // instead of throwing later.
+                    loaded.Games = (loaded.Games ?? new()).Where(g => g is not null).ToList();
+                    foreach (var game in loaded.Games) game.Name ??= "";
                     library._data = loaded;
                     // Guard against a hand-edited file: NextId must stay ahead of every existing id or
                     // a new entry would collide with one the Switch might still have cached.
@@ -46,6 +52,10 @@ public sealed class GameLibrary
         catch (Exception ex)
         {
             Logger.Log("GameLibrary", $"failed to load {LibraryPath}, starting empty: {ex.Message}");
+            // Keep the broken file as .bak before it can be overwritten by the next save - it may be
+            // the only copy of a library the user hand-edited.
+            try { if (File.Exists(LibraryPath)) File.Copy(LibraryPath, LibraryPath + ".bak", overwrite: true); }
+            catch { /* best-effort */ }
         }
         return library;
     }
@@ -110,13 +120,20 @@ public sealed class GameLibrary
 
     private void SaveLocked()
     {
+        // Same atomic/best-effort contract as Config.Save: temp file next to the target, then swap
+        // it in with the previous contents kept as .bak. A failed write leaves the old library.json
+        // intact (and logs), instead of a truncated file the next start would drop to empty.
+        var tempPath = LibraryPath + ".tmp";
         try
         {
-            File.WriteAllText(LibraryPath, JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
+            if (File.Exists(LibraryPath)) File.Replace(tempPath, LibraryPath, LibraryPath + ".bak", ignoreMetadataErrors: true);
+            else File.Move(tempPath, LibraryPath, overwrite: true);
         }
         catch (Exception ex)
         {
             Logger.Log("GameLibrary", $"failed to save {LibraryPath}: {ex.Message}");
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best-effort cleanup */ }
         }
     }
 }

@@ -89,6 +89,12 @@ public sealed class VideoEncoder : IDisposable
     /// window's size moves away from this, the capture needs restarting with a new fit.</summary>
     public (int Width, int Height) CaptureSize { get; private set; }
 
+    /// <summary>Forward the client's free-running FEC counters to the running sender's adaptive
+    /// parity (Wi-Fi only, Config.AdaptiveFec). A no-op when no sender is running - the next
+    /// VideoSender simply starts at the default 20%.</summary>
+    public void OnClientTelemetry(uint recoveredPacketCount, uint lostFrameCount)
+        => _sender?.OnClientTelemetry(recoveredPacketCount, lostFrameCount);
+
     /// <summary>True once ffmpeg has gone too long without reporting encode progress - before the
     /// first frame, "too long" is <see cref="StartupGrace"/> (cold start can legitimately take a
     /// while); afterward it's <paramref name="threshold"/>, the caller-supplied steady-state limit.
@@ -139,7 +145,10 @@ public sealed class VideoEncoder : IDisposable
         ActiveCodec = codec;
         var pixelFormat = EncoderSelection.PixelFormat(encoder);
         _sender = new VideoSender(switchEndpoint, _config.Fps, codec,
-            internet: _config.ConnectionMode == Session.ConnectionMode.Internet);
+            internet: _config.ConnectionMode == Session.ConnectionMode.Internet,
+            adaptiveFec: _config.AdaptiveFec,
+            minParityPercent: _config.MinParityPercent,
+            maxParityPercent: _config.MaxParityPercent);
         _sender.WindowFps += fps => OutputFps?.Invoke(fps);
         // RTP over plain udp:// (not rtp://, which would also send RTCP to a second port nobody
         // listens on). Loopback has no 1500-byte MTU: big packets keep a frame to a few datagrams.

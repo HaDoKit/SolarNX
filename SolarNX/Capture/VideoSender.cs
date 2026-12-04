@@ -66,10 +66,50 @@ public sealed class VideoSender : IDisposable
     // (it is in every datagram's header) - nothing to change on that side.
     public const double ParityRatioWifi = 0.20;
     public const double ParityRatioInternet = 0.40;
-    private readonly double _parityRatio;
+    // v2: on Wi-Fi this is no longer readonly - LogStatsIfDue adapts it from the client's own FEC
+    // telemetry (see OnClientTelemetry/AdaptFec). It is only written on the sender thread (the same
+    // thread that reads it in SendFrame), so no lock is needed for the ratio itself. Internet mode
+    // keeps the fixed 40%: its losses are router/ISP bursts that the adaptive signal (recovered
+    // shards, lost frames) reacts to a whole 5s window late, and the relay path is experimental -
+    // the fixed, higher parity is the safer choice there.
+    private double _parityRatio;
     // A small frame of 1-5 shards would get 0-1 parity shards from the ratio alone - not enough
     // to survive the occasional pair of losses (Internet: twice that).
     private readonly int _minParityShards;
+
+    // Adaptive FEC (Wi-Fi only, Config.AdaptiveFec). Bounds are ratios in [0,1]; the default 20%
+    // sits between them. The percentage is carried in every datagram's header (byte 6, "parity
+    // shards in this block"), and the client reads it per block in reassembly.c - so changing it
+    // frame to frame needs no protocol change on the Switch.
+    private readonly bool _adaptiveFec;
+    private readonly double _minParityRatio;
+    private readonly double _maxParityRatio;
+    private static readonly TimeSpan MinFecChangeInterval = TimeSpan.FromSeconds(10);
+    // EWMA alpha matches AdaptiveBitrateController: ~16s time constant at a 5s window.
+    private const double FecEwmaAlpha = 0.3;
+    // Sustained loss signals: >2% of data shards rebuilt by FEC, or >0.5% of frames unrecoverable.
+    private const double FecRecoveredBadRatio = 0.02;
+    private const double FecLostBadRatio = 0.005;
+    private const int FecBadWindowsBeforeRaise = 2;   // 2 bad windows in a row -> +5% parity
+    private const int FecCleanWindowsBeforeLower = 6; // 6 clean windows -> -5% parity
+    private const double FecParityStep = 0.05;
+
+    private readonly object _telemetryLock = new();
+    private uint _telemetryRecovered;
+    private uint _telemetryLost;
+    private bool _telemetrySeen;
+    private DateTime _telemetryUpdatedUtc = DateTime.MinValue;
+
+    // Sender-thread-only FEC state (AdaptFec runs from LogStatsIfDue on the sender thread).
+    private bool _fecBaselineCaptured;
+    private uint _lastTelemetryRecovered;
+    private uint _lastTelemetryLost;
+    private bool _fecEwmaInitialized;
+    private double _fecEwmaRecoveredRatio;
+    private double _fecEwmaLostRatio;
+    private int _fecBadStreak;
+    private int _fecCleanStreak;
+    private DateTime _lastFecChangeUtc = DateTime.MinValue;
     // ~60KB: an ordinary frame up to ~30Mbps at 60fps. Above that it's a keyframe (or a scene cut).
     private const int PaceAbovePackets = 48;
     private const int PaceGroupPackets = 16;
@@ -105,10 +145,24 @@ public sealed class VideoSender : IDisposable
     /// <param name="codec">What ffmpeg encodes - decides the RTP payload format.</param>
     /// <param name="internet">Internet mode: <see cref="ParityRatioInternet"/> and every frame spread
     /// over the frame interval. Otherwise <see cref="ParityRatioWifi"/> and the Wi-Fi pacing.</param>
-    public VideoSender(IPEndPoint target, int fps, VideoCodec codec, bool internet = false)
+    /// <param name="adaptiveFec">Wi-Fi: let <see cref="OnClientTelemetry"/> move the parity percentage
+    /// between <paramref name="minParityPercent"/> and <paramref name="maxParityPercent"/>.
+    /// Ignored in Internet mode (fixed <see cref="ParityRatioInternet"/>).</param>
+    public VideoSender(IPEndPoint target, int fps, VideoCodec codec, bool internet = false,
+        bool adaptiveFec = true, int minParityPercent = 10, int maxParityPercent = 35)
     {
-        var parityRatio = internet ? ParityRatioInternet : ParityRatioWifi;
         _internet = internet;
+        _adaptiveFec = adaptiveFec && !internet;
+        // Clamp the configured bounds to a sane range: an old/hand-edited config.json must not be
+        // able to ask for 200% parity or a min above max. The per-block Math.Min(MaxParity, ...)
+        // below is still the hard safety cap.
+        _minParityRatio = Math.Clamp(minParityPercent / 100.0, 0.0, 0.90);
+        _maxParityRatio = Math.Clamp(maxParityPercent / 100.0, _minParityRatio, 0.90);
+        var parityRatio = internet
+            ? ParityRatioInternet
+            : _adaptiveFec
+                ? Math.Clamp(ParityRatioWifi, _minParityRatio, _maxParityRatio)
+                : ParityRatioWifi;
         _frameIntervalSeconds = 1.0 / Math.Max(1, fps);
         _parityRatio = parityRatio;
         _minParityShards = internet ? 4 : 2;
@@ -452,6 +506,21 @@ public sealed class VideoSender : IDisposable
     /// adaptive NVENC preset's measure of whether the encoder keeps up. Raised on the sender thread.</summary>
     public event Action<double>? WindowFps;
 
+    /// <summary>The client's free-running FEC counters, forwarded from AppOrchestrator's
+    /// HidPacket handler (~43Hz). Only the latest values are kept; AdaptFec diffs them once per
+    /// stats window on the sender thread. No-ops unless adaptive FEC is active (Wi-Fi).</summary>
+    public void OnClientTelemetry(uint recoveredPacketCount, uint lostFrameCount)
+    {
+        if (!_adaptiveFec) return;
+        lock (_telemetryLock)
+        {
+            _telemetryRecovered = recoveredPacketCount;
+            _telemetryLost = lostFrameCount;
+            _telemetrySeen = true;
+            _telemetryUpdatedUtc = DateTime.UtcNow;
+        }
+    }
+
     private void LogStatsIfDue()
     {
         var now = DateTime.UtcNow;
@@ -462,8 +531,93 @@ public sealed class VideoSender : IDisposable
             $"{_statFrames / seconds:0.#} fps ({_statKeyframes} keyframes), {_statBytes * 8 / seconds / 1000:0} kbps video, " +
             $"{_statDatagrams} datagrams of which {_statParity} parity ({100.0 * _statParity / Math.Max(1, _statDatagrams - _statParity):0}%), " +
             $"{_statDamaged} frames lost on loopback");
+        // Before the stats reset - AdaptFec uses this window's datagram/frame counts as the
+        // denominator for the client's recovered/lost deltas.
+        AdaptFec(now);
         _lastStatsUtc = now;
         _statFrames = _statKeyframes = _statBytes = _statDatagrams = _statParity = _statDamaged = 0;
+    }
+
+    // Wi-Fi adaptive parity. The client rebuilds lost shards from the parity already sent, so a high
+    // recovered-shard rate means the link is losing more than the current parity comfortably covers;
+    // an unrecoverable frame is the strongest signal. Both are EWMA-smoothed so a single burst does
+    // not move the percentage. This runs on the sender thread only - _parityRatio is read there in
+    // SendFrame, so no lock is needed for it.
+    private void AdaptFec(DateTime now)
+    {
+        if (!_adaptiveFec) return;
+
+        uint recovered, lost;
+        DateTime updated;
+        lock (_telemetryLock)
+        {
+            if (!_telemetrySeen) return;
+            recovered = _telemetryRecovered;
+            lost = _telemetryLost;
+            updated = _telemetryUpdatedUtc;
+        }
+        // No fresh telemetry this window (client paused/stopped) - do not read the unchanged
+        // counters as a "clean" window and step parity down on no evidence.
+        if (now - updated > StatsInterval * 2) return;
+
+        if (!_fecBaselineCaptured)
+        {
+            _lastTelemetryRecovered = recovered;
+            _lastTelemetryLost = lost;
+            _fecBaselineCaptured = true;
+            return;
+        }
+        var deltaRecovered = recovered >= _lastTelemetryRecovered ? recovered - _lastTelemetryRecovered : 0;
+        var deltaLost = lost >= _lastTelemetryLost ? lost - _lastTelemetryLost : 0;
+        _lastTelemetryRecovered = recovered;
+        _lastTelemetryLost = lost;
+
+        var dataShards = Math.Max(1, _statDatagrams - _statParity);
+        var frames = Math.Max(1, _statFrames);
+        var recoveredSample = Math.Clamp((double)deltaRecovered / dataShards, 0.0, 1.0);
+        var lostSample = Math.Clamp((double)deltaLost / frames, 0.0, 1.0);
+        if (!_fecEwmaInitialized)
+        {
+            _fecEwmaRecoveredRatio = recoveredSample;
+            _fecEwmaLostRatio = lostSample;
+            _fecEwmaInitialized = true;
+        }
+        else
+        {
+            _fecEwmaRecoveredRatio = FecEwmaAlpha * recoveredSample + (1 - FecEwmaAlpha) * _fecEwmaRecoveredRatio;
+            _fecEwmaLostRatio = FecEwmaAlpha * lostSample + (1 - FecEwmaAlpha) * _fecEwmaLostRatio;
+        }
+
+        var bad = _fecEwmaRecoveredRatio > FecRecoveredBadRatio || _fecEwmaLostRatio > FecLostBadRatio;
+        if (bad)
+        {
+            _fecBadStreak++;
+            _fecCleanStreak = 0;
+        }
+        else
+        {
+            _fecBadStreak = 0;
+            _fecCleanStreak++;
+        }
+
+        if (now - _lastFecChangeUtc < MinFecChangeInterval) return;
+
+        double target;
+        if (bad && _fecBadStreak >= FecBadWindowsBeforeRaise)
+            target = Math.Min(_maxParityRatio, _parityRatio + FecParityStep);
+        else if (!bad && _fecCleanStreak >= FecCleanWindowsBeforeLower)
+            target = Math.Max(_minParityRatio, _parityRatio - FecParityStep);
+        else
+            return;
+
+        if (Math.Abs(target - _parityRatio) < 1e-9) return; // already at a bound
+        var old = _parityRatio;
+        _parityRatio = target;
+        _lastFecChangeUtc = now;
+        _fecBadStreak = 0;
+        _fecCleanStreak = 0;
+        Logger.Log("VideoSender",
+            $"adaptive FEC: {old * 100:0}% -> {target * 100:0}% parity (reason: ewma recovered {_fecEwmaRecoveredRatio * 100:0.##}% shards, lost {_fecEwmaLostRatio * 100:0.##}% frames, {(bad ? "bad" : "clean")} streak)");
     }
 
     public void Dispose()

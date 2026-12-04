@@ -32,9 +32,33 @@ public sealed class TouchInjector : IDisposable
     private const int ReferenceWidth = 1280;
     private const int ReferenceHeight = 720;
 
-    private Process? _helper;
-    private bool _wasDown;
+    private volatile Process? _helper;
     private bool _startFailed;
+
+    // Engineering diary: the HID read thread used to call _helper.StandardInput.WriteLine()
+    // directly. That is a synchronous pipe write - if touchhelper.exe is slow, stopped, or its
+    // stdin pipe fills, the whole HID read loop (and with it gamepad/video telemetry) stalls on a
+    // touch command. Now Update() only computes the touch state and enqueues a line; a dedicated
+    // writer thread drains the queue and does the actual stdin write. The queue is bounded and
+    // drops the oldest command on overflow, so a stuck helper can never grow it without bound.
+    private const int MaxQueuedCommands = 64;
+    private readonly object _queueLock = new();
+    private readonly Queue<string> _queue = new();
+    private readonly AutoResetEvent _queueSignal = new(false);
+    private Thread? _writerThread;
+    private volatile bool _writerStopping;
+
+    // Logical touch state as last enqueued, guarded by _queueLock. _wasDown also drives D vs M and
+    // whether Release() needs to send U.
+    private bool _wasDown;
+    private int _lastX;
+    private int _lastY;
+
+    public TouchInjector()
+    {
+        _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "TouchInjectorWriter" };
+        _writerThread.Start();
+    }
 
     /// <summary>Feeds one HID packet's touch fields. Coordinates of (0,0) mean "not touching" -
     /// matches the original client behavior (main.js checked `if (touchX1 &amp;&amp; touchY1)`).</summary>
@@ -49,8 +73,7 @@ public sealed class TouchInjector : IDisposable
 
         if (!isDown)
         {
-            if (_wasDown) Send("U");
-            _wasDown = false;
+            Release();
             return;
         }
 
@@ -69,12 +92,10 @@ public sealed class TouchInjector : IDisposable
             if (!TryMapIntoWindow(TargetWindow, touchX1, touchY1, out var wx, out var wy))
             {
                 // Touch on the letterbox bars (or the window is gone) - treat as no touch.
-                if (_wasDown) Send("U");
-                _wasDown = false;
+                Release();
                 return;
             }
-            Send(_wasDown ? $"M {wx} {wy}" : $"D {wx} {wy}");
-            _wasDown = true;
+            EnqueueTouch(wx, wy);
             return;
         }
 
@@ -84,8 +105,66 @@ public sealed class TouchInjector : IDisposable
         var x = bounds.X + (int)(touchX1 * (bounds.Width / (double)ReferenceWidth));
         var y = bounds.Y + (int)(touchY1 * (bounds.Height / (double)ReferenceHeight));
 
-        Send(_wasDown ? $"M {x} {y}" : $"D {x} {y}");
-        _wasDown = true;
+        EnqueueTouch(x, y);
+    }
+
+    /// <summary>Releases a currently-held touch contact (enqueues U). Safe to call when nothing is
+    /// down. Called at session end and from Dispose so a finger never stays "stuck" on Windows.</summary>
+    public void Release()
+    {
+        lock (_queueLock)
+        {
+            if (!_wasDown) return;
+            _wasDown = false;
+            _lastX = _lastY = 0;
+            EnqueueCommandLocked("U");
+        }
+    }
+
+    // Caller holds _queueLock. Deduplicates unchanged (x, y, down) states so a stream of identical
+    // HID packets doesn't flood the writer/helper.
+    private void EnqueueTouch(int x, int y)
+    {
+        lock (_queueLock)
+        {
+            if (_wasDown && x == _lastX && y == _lastY) return;
+            var command = _wasDown ? $"M {x} {y}" : $"D {x} {y}";
+            _wasDown = true;
+            _lastX = x;
+            _lastY = y;
+            EnqueueCommandLocked(command);
+        }
+    }
+
+    // Caller holds _queueLock. Bounded, drop-oldest - see the field comment above.
+    private void EnqueueCommandLocked(string command)
+    {
+        if (_queue.Count >= MaxQueuedCommands) _queue.Dequeue();
+        _queue.Enqueue(command);
+        _queueSignal.Set();
+    }
+
+    private void WriterLoop()
+    {
+        while (true)
+        {
+            string? command;
+            lock (_queueLock)
+            {
+                command = _queue.Count > 0 ? _queue.Dequeue() : null;
+            }
+
+            if (command is null)
+            {
+                // Drain everything still queued before honouring the stop request, so a final U
+                // enqueued by Release()/Dispose() still reaches the helper.
+                if (_writerStopping) break;
+                _queueSignal.WaitOne(200);
+                continue;
+            }
+
+            WriteCommand(command);
+        }
     }
 
     private static bool TryMapIntoWindow(IntPtr hwnd, uint touchX, uint touchY, out int screenX, out int screenY)
@@ -133,6 +212,17 @@ public sealed class TouchInjector : IDisposable
             };
             _helper.Start();
             ChildProcessJob.Assign(_helper); // see ChildProcessJob - otherwise orphaned on a crash/debugger stop
+
+            // A (re)started helper has no contact down. Drop any stale queued commands (an M
+            // without a preceding D would be meaningless to the new process) and reset the logical
+            // state so the next contact is sent as D, not M.
+            lock (_queueLock)
+            {
+                _queue.Clear();
+                _wasDown = false;
+                _lastX = _lastY = 0;
+            }
+
             Logger.Log("TouchInjector", "touchhelper.exe started");
             return true;
         }
@@ -144,7 +234,8 @@ public sealed class TouchInjector : IDisposable
         }
     }
 
-    private void Send(string command)
+    // Runs on the dedicated writer thread, never on the HID read thread.
+    private void WriteCommand(string command)
     {
         try
         {
@@ -158,6 +249,14 @@ public sealed class TouchInjector : IDisposable
 
     public void Dispose()
     {
+        // Release a held contact first (if any), then let the writer drain that final U before it
+        // stops. Without this a finger could stay pressed on the desktop after the session ends.
+        Release();
+        _writerStopping = true;
+        _queueSignal.Set();
+        var writerStopped = _writerThread?.Join(500) ?? true;
+        _writerThread = null;
+
         try
         {
             if (_helper is { HasExited: false })
@@ -169,5 +268,8 @@ public sealed class TouchInjector : IDisposable
         catch { /* best-effort teardown */ }
         _helper?.Dispose();
         _helper = null;
+        // Only dispose the signal if the writer actually exited - otherwise a still-blocked writer
+        // could observe a disposed handle.
+        if (writerStopped) _queueSignal.Dispose();
     }
 }

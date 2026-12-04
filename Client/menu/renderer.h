@@ -4,8 +4,9 @@
 #include "starsystem.h"
 
 // Allocates and initializes a MenuContext: SDL2 (video/timer), SDL2_image, SDL2_ttf, mounts
-// romfs (must already be initialized via romfsInit() - see main.c), and loads the Switch's own
-// shared system font via the pl service (no bundled font file needed). Returns NULL on failure.
+// romfs (must already be initialized via romfsInit() - see main.c), and loads the UI fonts via
+// menuFontDataLoad (OS shared fonts, or the bundled fallback in testing builds - see menu/fonts.c).
+// Returns NULL on failure.
 MenuContext *makeRenderer(void);
 
 // Deallocates a MenuContext and tears down SDL2/SDL2_image/SDL2_ttf/pl. Call once, after the menu

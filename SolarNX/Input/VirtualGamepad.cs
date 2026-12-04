@@ -56,16 +56,36 @@ public sealed class VirtualGamepadHub : IDisposable
         get => _mode;
         set
         {
-            if (_mode == value) return;
-            _mode = value;
-            DisconnectAll();
+            // Same lock as Apply/DisconnectAll - a Mode change must not tear pads down while the
+            // HID read thread is in the middle of applying a packet.
+            lock (_gate)
+            {
+                if (_mode == value) return;
+                _mode = value;
+                DisconnectAllLocked();
+            }
         }
     }
     private ControllerMode _mode = ControllerMode.Xbox360;
 
-    private readonly ViGEmClient _client = new();
+    // Serializes Apply (HID read thread) against Mode switches / DisconnectAll (session teardown
+    // thread) so a controller can't be unplugged mid-Apply or a stale Mode read half-applied.
+    private readonly object _gate = new();
+
+    // Engineering diary: this used to be `= new()` in the field initializer, so a machine without
+    // ViGEmBus installed threw out of the VirtualGamepadHub constructor - which AppOrchestrator
+    // constructs eagerly, taking the whole app down before the window even appeared. The client is
+    // now created lazily on first use; a failure is remembered as Unavailable and every later
+    // Apply() is a no-op (one log line, not one per packet). The settings screen's "install driver"
+    // button still works because nothing here prevents the app from starting.
+    private ViGEmClient? _client;
+    private bool _clientTried;
     private readonly IXbox360Controller?[] _xbox360Controllers = new IXbox360Controller?[5]; // 1-based, 0 unused
     private readonly IDualShock4Controller?[] _ds4Controllers = new IDualShock4Controller?[5];
+
+    // Last submitted Xbox360 state per slot (1-based), used to skip a report entirely when nothing
+    // changed - see ApplyXbox360State. Valid=false forces the next Apply to submit a full report.
+    private readonly Xbox360StateCache[] _xbox360Caches = Enumerable.Range(0, 5).Select(_ => new Xbox360StateCache()).ToArray();
 
     // Minus+Plus -> Guide/PS, per controller slot (1-based like the arrays above) - see GuideButtonChord.
     private readonly GuideButtonChord[] _guideChords = Enumerable.Range(0, 5).Select(_ => new GuideButtonChord()).ToArray();
@@ -75,54 +95,105 @@ public sealed class VirtualGamepadHub : IDisposable
         GameBarSuppressor.Disable();
     }
 
+    /// <summary>Whether virtual controllers can actually be created right now (ViGEmBus present and
+    /// the client could be constructed). Queried lazily - the first call attempts the connection, so
+    /// this is also how the UI can tell the user the driver is missing without a session.</summary>
+    public bool IsAvailable
+    {
+        get
+        {
+            lock (_gate) return EnsureClient() is not null;
+        }
+    }
+
+    // Caller must hold _gate. Creates the ViGEm client at most once; a failure is sticky (no retry
+    // per packet) and logged exactly once - see the field comment.
+    private ViGEmClient? EnsureClient()
+    {
+        if (_client is not null) return _client;
+        if (_clientTried) return null;
+        _clientTried = true;
+        try
+        {
+            _client = new ViGEmClient();
+            Logger.Log("VirtualGamepad", "ViGEmBus client created");
+            return _client;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("VirtualGamepad", $"ViGEmBus unavailable - virtual controllers disabled until the driver is installed: {ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>A game set a virtual pad's motors: player index 0-3, large motor, small motor (0-255).
     /// Raised on ViGEm's callback thread (Xbox360) or the pad's output-report thread (DualShock4).</summary>
     public event Action<int, byte, byte>? RumbleChanged;
 
     public void Apply(HidPacket packet)
     {
-        var count = Math.Clamp((int)packet.ControllerCount, 0, 4);
-
-        for (var i = 0; i < 4; i++)
+        // Called from the HID read thread; Mode/DisconnectAll run on session teardown. Serializing
+        // them keeps a pad from being disconnected mid-Apply or Mode changing between the check
+        // and the plug-in below.
+        lock (_gate)
         {
-            var id = i + 1;
-            if (i < count)
+            // No ViGEmBus: no-op, silently after the one log line EnsureClient already wrote. This is
+            // the hot path (every HID packet) - it must never throw and must never spam the log.
+            if (EnsureClient() is null) return;
+
+            var count = Math.Clamp((int)packet.ControllerCount, 0, 4);
+
+            for (var i = 0; i < 4; i++)
             {
-                var state = packet.Controllers[i];
-                var chord = _guideChords[id].Update(state.Minus, state.Plus);
-                if (_mode == ControllerMode.Xbox360)
+                var id = i + 1;
+                if (i < count)
                 {
-                    if (_xbox360Controllers[id] is null)
+                    var state = packet.Controllers[i];
+                    var chord = _guideChords[id].Update(state.Minus, state.Plus);
+                    if (_mode == ControllerMode.Xbox360)
                     {
-                        _xbox360Controllers[id] = PlugInXbox360(id);
+                        if (_xbox360Controllers[id] is null)
+                        {
+                            _xbox360Controllers[id] = PlugInXbox360(id);
+                        }
+                        ApplyXbox360State(id, _xbox360Controllers[id]!, state, chord, SwapAbxy);
                     }
-                    ApplyXbox360State(_xbox360Controllers[id]!, state, chord, SwapAbxy);
+                    else
+                    {
+                        if (_ds4Controllers[id] is null)
+                        {
+                            _ds4Controllers[id] = PlugInDs4(id);
+                        }
+                        ApplyDs4State(_ds4Controllers[id]!, state, chord, SwapAbxy);
+                    }
                 }
                 else
                 {
-                    if (_ds4Controllers[id] is null)
-                    {
-                        _ds4Controllers[id] = PlugInDs4(id);
-                    }
-                    ApplyDs4State(_ds4Controllers[id]!, state, chord, SwapAbxy);
+                    if (_xbox360Controllers[id] is not null) UnplugXbox360At(id);
+                    if (_ds4Controllers[id] is not null) UnplugDs4At(id);
+                    _guideChords[id].Reset();
                 }
-            }
-            else
-            {
-                if (_xbox360Controllers[id] is not null) UnplugXbox360At(id);
-                if (_ds4Controllers[id] is not null) UnplugDs4At(id);
-                _guideChords[id].Reset();
             }
         }
     }
 
     private IXbox360Controller PlugInXbox360(int id)
     {
-        var pad = _client.CreateXbox360Controller();
+        // Apply() only reaches here after EnsureClient() returned non-null.
+        var pad = _client!.CreateXbox360Controller();
+        // Engineering diary: AutoSubmitReport used to be left at its default (true), so every one
+        // of the 22 SetAxisValue/SetButtonState/SetSliderValue calls in ApplyXbox360State submitted
+        // its own report - 22 IOCTLs per packet, plus the game briefly saw every intermediate
+        // state (e.g. dpad pressed before the stick moved). We now stage the whole frame locally
+        // and submit exactly once (see ApplyXbox360State).
+        pad.AutoSubmitReport = false;
         // Not obsolete for Xbox360 (unlike DS4's, see PlugInDs4) - the driver's own XInput
         // SetState notifications, one per change.
         pad.FeedbackReceived += (_, e) => RumbleChanged?.Invoke(id - 1, e.LargeMotor, e.SmallMotor);
         pad.Connect();
+        // A freshly plugged pad starts at neutral; make sure the first Apply submits a full report
+        // instead of being skipped against a stale cache from a previous controller in this slot.
+        _xbox360Caches[id].Valid = false;
         Logger.Log("VirtualGamepad", $"controller {id} connected via ViGEmBus (Xbox360)");
         return pad;
     }
@@ -131,7 +202,7 @@ public sealed class VirtualGamepadHub : IDisposable
 
     private IDualShock4Controller PlugInDs4(int id)
     {
-        var pad = _client.CreateDualShock4Controller();
+        var pad = _client!.CreateDualShock4Controller();
         pad.Connect();
         Logger.Log("VirtualGamepad", $"controller {id} connected via ViGEmBus (DualShock4)");
 
@@ -210,14 +281,20 @@ public sealed class VirtualGamepadHub : IDisposable
         try { _xbox360Controllers[id]?.Disconnect(); }
         catch (Exception ex) { Logger.Log("VirtualGamepad", $"controller {id} disconnect failed (already gone?): {ex.Message}"); }
         _xbox360Controllers[id] = null;
+        _xbox360Caches[id].Valid = false; // next plug-in must submit a full report
         _guideChords[id].Reset();
         Logger.Log("VirtualGamepad", $"controller {id} disconnected (Xbox360)");
     }
 
     private void UnplugDs4At(int id)
     {
-        _ds4DrainCts[id]?.Cancel();
+        // Capture, cancel and release the drain-loop token source. Cancelling lets the drain thread
+        // notice within its ~500ms wait; disposing the CTS here (and nulling the slot) is what the
+        // old code was missing - the sources otherwise lived until the process ended.
+        var cts = _ds4DrainCts[id];
         _ds4DrainCts[id] = null;
+        try { cts?.Cancel(); } catch { /* best-effort teardown */ }
+        try { cts?.Dispose(); } catch { /* best-effort teardown */ }
         try { _ds4Controllers[id]?.Disconnect(); }
         catch (Exception ex) { Logger.Log("VirtualGamepad", $"controller {id} disconnect failed (already gone?): {ex.Message}"); }
         _ds4Controllers[id] = null;
@@ -225,48 +302,93 @@ public sealed class VirtualGamepadHub : IDisposable
         Logger.Log("VirtualGamepad", $"controller {id} disconnected (DualShock4)");
     }
 
-    private static void ApplyXbox360State(IXbox360Controller pad, ControllerState s, GuideButtonChord.Output chord, bool swapAbxy)
+    private sealed class Xbox360StateCache
     {
-        pad.SetAxisValue(Xbox360Axis.LeftThumbX, ToShortAxis(ConvertAnalog(s.LJoyX)));
-        pad.SetAxisValue(Xbox360Axis.LeftThumbY, ToShortAxis(ConvertAnalog(s.LJoyY)));
-        pad.SetAxisValue(Xbox360Axis.RightThumbX, ToShortAxis(ConvertAnalog(s.RJoyX)));
-        pad.SetAxisValue(Xbox360Axis.RightThumbY, ToShortAxis(ConvertAnalog(s.RJoyY)));
+        public bool Valid;
+        public short LeftX, LeftY, RightX, RightY;
+        public ushort Buttons;
+        public byte LeftTrigger, RightTrigger;
+    }
+
+    /// <summary>Stages the whole packet and submits it once. Engineering diary: with
+    /// AutoSubmitReport left at its default (true), each of the 22 convenience setters issued its
+    /// own IOCTL - 22 reports per packet, and the game saw every intermediate state (e.g. dpad
+    /// pressed before the sticks moved). Now the setters only update local state and a single
+    /// SubmitReport() flushes it; when the packet is identical to the last submitted one,
+    /// SubmitReport() is skipped entirely (0 IOCTLs).</summary>
+    private void ApplyXbox360State(int id, IXbox360Controller pad, ControllerState s, GuideButtonChord.Output chord, bool swapAbxy)
+    {
+        var leftX = ToShortAxis(ConvertAnalog(s.LJoyX));
+        var leftY = ToShortAxis(ConvertAnalog(s.LJoyY));
+        var rightX = ToShortAxis(ConvertAnalog(s.RJoyX));
+        var rightY = ToShortAxis(ConvertAnalog(s.RJoyY));
 
         // Confirmed live: the two branches below were swapped relative to reality - with
         // swapAbxy=true (the "Раскладка Switch" toggle checked), the controller actually behaved
         // as plain Xbox passthrough, and vice versa. Branch bodies fixed in place; the swapAbxy
         // condition itself is unchanged.
+        bool a, b, x, y;
         if (swapAbxy)
         {
-            pad.SetButtonState(Xbox360Button.B, s.B);
-            pad.SetButtonState(Xbox360Button.A, s.A);
-            pad.SetButtonState(Xbox360Button.X, s.X);
-            pad.SetButtonState(Xbox360Button.Y, s.Y);
+            b = s.B; a = s.A; x = s.X; y = s.Y;
         }
         else
         {
-            pad.SetButtonState(Xbox360Button.B, s.A);
-            pad.SetButtonState(Xbox360Button.A, s.B);
-            pad.SetButtonState(Xbox360Button.X, s.Y);
-            pad.SetButtonState(Xbox360Button.Y, s.X);
+            b = s.A; a = s.B; x = s.Y; y = s.X;
         }
 
+        // Build the full XInput button bitmask (SetButtonsFull) in one shot instead of 15 separate
+        // SetButtonState calls. The static Xbox360Button instances carry the same bit values the
+        // driver's XInput state uses.
+        ushort buttons = 0;
+        if (a) buttons |= Xbox360Button.A.Value;
+        if (b) buttons |= Xbox360Button.B.Value;
+        if (x) buttons |= Xbox360Button.X.Value;
+        if (y) buttons |= Xbox360Button.Y.Value;
         // Minus/Plus go through the chord filter (Minus+Plus = Guide, i.e. Steam's menu button).
-        pad.SetButtonState(Xbox360Button.Back, chord.Minus);
-        pad.SetButtonState(Xbox360Button.Start, chord.Plus);
-        pad.SetButtonState(Xbox360Button.Guide, chord.Guide);
-        pad.SetButtonState(Xbox360Button.LeftShoulder, s.L);
-        pad.SetButtonState(Xbox360Button.RightShoulder, s.R);
-        pad.SetButtonState(Xbox360Button.LeftThumb, s.LS);
-        pad.SetButtonState(Xbox360Button.RightThumb, s.RS);
-        pad.SetButtonState(Xbox360Button.Up, s.Up);
-        pad.SetButtonState(Xbox360Button.Down, s.Down);
-        pad.SetButtonState(Xbox360Button.Left, s.Left);
-        pad.SetButtonState(Xbox360Button.Right, s.Right);
+        if (chord.Minus) buttons |= Xbox360Button.Back.Value;
+        if (chord.Plus) buttons |= Xbox360Button.Start.Value;
+        if (chord.Guide) buttons |= Xbox360Button.Guide.Value;
+        if (s.L) buttons |= Xbox360Button.LeftShoulder.Value;
+        if (s.R) buttons |= Xbox360Button.RightShoulder.Value;
+        if (s.LS) buttons |= Xbox360Button.LeftThumb.Value;
+        if (s.RS) buttons |= Xbox360Button.RightThumb.Value;
+        if (s.Up) buttons |= Xbox360Button.Up.Value;
+        if (s.Down) buttons |= Xbox360Button.Down.Value;
+        if (s.Left) buttons |= Xbox360Button.Left.Value;
+        if (s.Right) buttons |= Xbox360Button.Right.Value;
 
         // ZL/ZR are boolean in the wire format, so triggers are all-or-nothing (matches main.js).
-        pad.SetSliderValue(Xbox360Slider.LeftTrigger, (byte)(s.ZL ? 255 : 0));
-        pad.SetSliderValue(Xbox360Slider.RightTrigger, (byte)(s.ZR ? 255 : 0));
+        var leftTrigger = (byte)(s.ZL ? 255 : 0);
+        var rightTrigger = (byte)(s.ZR ? 255 : 0);
+
+        var cache = _xbox360Caches[id];
+        if (cache.Valid &&
+            cache.LeftX == leftX && cache.LeftY == leftY &&
+            cache.RightX == rightX && cache.RightY == rightY &&
+            cache.Buttons == buttons &&
+            cache.LeftTrigger == leftTrigger && cache.RightTrigger == rightTrigger)
+        {
+            return; // nothing changed since the last report - no IOCTL at all
+        }
+
+        cache.Valid = true;
+        cache.LeftX = leftX;
+        cache.LeftY = leftY;
+        cache.RightX = rightX;
+        cache.RightY = rightY;
+        cache.Buttons = buttons;
+        cache.LeftTrigger = leftTrigger;
+        cache.RightTrigger = rightTrigger;
+
+        pad.SetAxisValue(Xbox360Axis.LeftThumbX, leftX);
+        pad.SetAxisValue(Xbox360Axis.LeftThumbY, leftY);
+        pad.SetAxisValue(Xbox360Axis.RightThumbX, rightX);
+        pad.SetAxisValue(Xbox360Axis.RightThumbY, rightY);
+        pad.SetButtonsFull(buttons);
+        pad.SetSliderValue(Xbox360Slider.LeftTrigger, leftTrigger);
+        pad.SetSliderValue(Xbox360Slider.RightTrigger, rightTrigger);
+        pad.SubmitReport(); // one report for the whole packet (AutoSubmitReport is off)
     }
 
     // --- DualShock4 raw-report path (see class doc comment for the verified byte layout) ---
@@ -347,8 +469,12 @@ public sealed class VirtualGamepadHub : IDisposable
     // convention ConvertAnalog/the Xbox360 path already use) - X axes don't need this.
     private static byte ToDs4AxisByte(double normalized, bool invert)
     {
-        var n = invert ? -normalized : normalized;
-        return (byte)Math.Clamp((n + 1) / 2 * 255, 0, 255);
+        // Clamp the normalized input explicitly (it is already in [-1,1], but this keeps the byte
+        // mapping well-defined if a caller ever hands in an out-of-range value), then round instead
+        // of truncating. (n+1)/2*255 puts exact centre at 127.5, which rounds to 128 - symmetric
+        // 0..255 with the neutral position at 128, matching real DS4 hardware.
+        var n = Math.Clamp(invert ? -normalized : normalized, -1.0, 1.0);
+        return (byte)Math.Round((n + 1) / 2 * 255, MidpointRounding.AwayFromZero);
     }
 
     // Standard HID hat-switch encoding: 0=N,1=NE,2=E,3=SE,4=S,5=SW,6=W,7=NW,8=neutral - matches
@@ -367,22 +493,30 @@ public sealed class VirtualGamepadHub : IDisposable
         return 8;
     }
 
-    // Mirrors main.js's convertAnalog: normalizes the raw wire int32 into [-1, 1].
-    private static double ConvertAnalog(int axis)
+    // Mirrors main.js's convertAnalog: normalizes the raw wire int32 into [-1, 1]. The old
+    // "if (na > 1) fold back" branch was dead for any axis the wire actually sends (values stay
+    // within ±32767), so this is now an explicit clamp. Dividing by 32767 (not 32767.5) makes the
+    // extreme ±32767 map exactly to ±1 instead of leaving a sliver of range unreachable.
+    private static double ConvertAnalog(int axis) => Math.Clamp(axis / 32767.0, -1.0, 1.0);
+
+    // Round (not truncate) so the centre really lands on 0 and the extremes reach ±32767 - the old
+    // *32766 truncation made the stick slightly asymmetric and cost a step at each end. Dead zones
+    // are deliberately not added here: games apply their own, and stacking a second one breaks
+    // small movements.
+    private static short ToShortAxis(double normalized)
     {
-        var na = axis / 32767.5;
-        if (na > 1)
-        {
-            na = 2 - na;
-            na = -na;
-        }
-        return na;
+        var scaled = Math.Round(Math.Clamp(normalized, -1.0, 1.0) * 32767.0, MidpointRounding.AwayFromZero);
+        return (short)Math.Clamp(scaled, short.MinValue, short.MaxValue);
     }
 
-    private static short ToShortAxis(double normalized) =>
-        (short)Math.Clamp(normalized * 32766, short.MinValue, short.MaxValue);
-
     public void DisconnectAll()
+    {
+        // Public entry point (session teardown); serialize against Apply on the HID read thread.
+        lock (_gate) DisconnectAllLocked();
+    }
+
+    // Caller must hold _gate (or be the only thread touching the pads, e.g. from Mode's setter).
+    private void DisconnectAllLocked()
     {
         for (var id = 1; id <= 4; id++)
         {
@@ -393,7 +527,21 @@ public sealed class VirtualGamepadHub : IDisposable
 
     public void Dispose()
     {
-        DisconnectAll();
-        _client.Dispose();
+        lock (_gate)
+        {
+            DisconnectAllLocked();
+            // Belt-and-suspenders: UnplugDs4At already cancels/disposes each drain CTS, but make
+            // sure nothing is left behind if a slot was somehow skipped.
+            for (var id = 0; id < _ds4DrainCts.Length; id++)
+            {
+                try { _ds4DrainCts[id]?.Dispose(); } catch { /* best-effort teardown */ }
+                _ds4DrainCts[id] = null;
+            }
+            // Best-effort and null-safe: a hub that never got as far as creating the client (no
+            // ViGEmBus) must still dispose cleanly, and ViGEmClient.Dispose itself must not be able
+            // to take the process down on the way out.
+            try { _client?.Dispose(); } catch (Exception ex) { Logger.Log("VirtualGamepad", $"ViGEm client dispose failed: {ex.Message}"); }
+            _client = null;
+        }
     }
 }

@@ -23,3 +23,9 @@ void audioExit(void);
 // reads/writes - see network.h's telemetry field doc comment).
 uint32_t audioGetReconnectCount(void);
 uint32_t audioGetConcealedFrameCount(void);
+
+// Remote control STATS snapshot (control/remote.c): audout buffers currently in flight and the
+// free-running drop/reconnect counters. Plain reads, no locking - the same contract as the two
+// getters above. Any NULL pointer is left untouched.
+void audioGetRemoteStats(uint32_t *inflight, uint32_t *late, uint32_t *backlog,
+                         uint32_t *concealed, uint32_t *driftDropped, uint32_t *reconnects);

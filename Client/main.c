@@ -17,6 +17,7 @@
 #include "settings/settings.h"
 #include "transport/transport.h"
 #include "control/control.h"
+#include "control/remote.h"
 
 // HID (network.c) blocks forever on its own accept/send loop, and video (video.c) blocks forever
 // pumping appMainLoop()/SDL - they can't both run on one thread, so HID gets its own. 0x4000
@@ -81,12 +82,21 @@ _Bool initNetwork() {
     // the console. Best-effort: not fatal if it fails (e.g. launched without -s, or launched
     // directly from hbmenu without nxlink at all) - the app should still run without it.
     logInit();
-    logWrite("network", "HID listen socket up on port %d", SOLARNX_HID_PORT);
+    // networkInit skips the HID listener in Internet mode (see network.c) - don't log it as up.
+    if (settingsGetConnectionMode() == SettingsConnection_Internet)
+        logWrite("network", "Internet mode - no HID TCP listener (the PC dials over UDP transport)");
+    else
+        logWrite("network", "HID listen socket up on port %d", SOLARNX_HID_PORT);
 
     // Before the first menu, so the host's library can arrive while it's on screen. Not fatal:
     // without it the "My games" tile just stays empty.
     if (!libraryStart())
         logWrite("library", "library listener failed to start - \"My games\" will stay empty");
+
+    // adb-like control/update channel (control/remote.c, TCP 19004). Wi-Fi only, like the library
+    // listener; not fatal either - without it the PC just can't manage or update this console.
+    if (!remoteStart())
+        logWrite("remote", "control listener failed to start");
 
     // Experimental Internet mode: this side dials the PC over one UDP port - session, library and
     // the video/audio relay all go through transport.c instead of the listeners above.
@@ -256,6 +266,16 @@ void main() {
     if (!initNetwork())
         return;
 
+#ifdef SOLARNX_TEST_AUTOPICK
+    // Test-build only (Makefile: TEST_AUTOPIICK=1): guest input in the Ryubing emulator is
+    // unreliable, so the app-selection menu below picks the Steam tile by itself once the host
+    // has made contact - no button press needed. Armed right here, where initNetwork() just
+    // finished: menuRequestSteamForTest() marks this moment as the >=5s grace period start, and
+    // menu.c's own frame loop - the app's main loop while the menu is open - runs the same pick
+    // the A press on the first tile performs, checking the host-contact cue per frame.
+    menuRequestSteamForTest();
+#endif
+
     // Runs before initInput(): menu.c's runAppSelectMenu() configures/reads a single dedicated
     // PadState of its own (padConfigureInput(1, ...)) rather than touching input.c's 4-player
     // setup. The choice made here (see inputSetAppTarget) must land before the HID send loop's
@@ -266,6 +286,7 @@ void main() {
     // (networkInit) and romfs are up yet, so that's all there is to tear down.
     if (!runMenuScreen()) {
         logWrite("main", "exit requested from the menu - shutting down");
+        remoteExit();
         networkExit();
         romfsExit();
         return;
@@ -334,5 +355,6 @@ void main() {
 
     inputExit();
 
+    remoteExit();
     romfsExit();
 }

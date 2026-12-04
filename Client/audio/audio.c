@@ -42,10 +42,29 @@
 #define AUDIO_DATAGRAM_BUFFER_SIZE 2048
 
 #define AUDIO_RECV_TIMEOUT_US         200000 // 200ms - just for periodic appIsRunning() checks
-#define AUDIO_MAX_PLC_FRAMES_PER_GAP  25       // ~0.5s cap - never try to conceal a long real drop
+#define AUDIO_MAX_PLC_FRAMES_PER_GAP  10       // bridge up to 200ms of loss with PLC; longer is a real dropout, reset instead
 
 #define AUDIO_RECONNECT_DELAY_NS     1000000000ULL // 1s
 #define AUDIO_HEARTBEAT_EVERY_FRAMES 250u           // ~5s at 50 frames/s (20ms frames)
+
+#define AUDIO_RCVBUF_SIZE            16384    // ~0.5s at the host's 128kbps target - see runStreamSession
+#define AUDIO_WATCHDOG_TIMEOUT_NS    3000000000ULL // 3s without a datagram means the stream stalled
+#define AUDIO_SUBMIT_WAIT_MS         25       // bounded wait for a free audout slot - absorbs micro-jitter, not backlog
+
+// No level-based drift-drop controller: a completely full audout queue (all 4 slots in flight,
+// 80ms buffered) is the NORMAL steady state of a healthy stream. Dropping at level 4 fired every
+// 500ms and discarded ~4% of the audio continuously, which was audible as crackle. Genuine
+// overflow is already covered by submitPcm's bounded 25ms wait plus the s_audioDroppedBacklog
+// counter, and the queue depth is capped at 4 buffers so latency cannot grow.
+#define AUDIO_LOG_RATE_LIMIT_NS             1000000000ULL // hot-path logs at most once per second
+#define AUDIO_LOG_EVERY_EVENTS              50u
+
+// RTP-like header fields (see the wire-format comment above).
+#define AUDIO_RTP_PAYLOAD_TYPE  97
+#define AUDIO_TIMESTAMP_OFFSET  4
+#define AUDIO_SSRC_OFFSET       8
+#define AUDIO_RTP_CLOCK_RATE    48000
+#define AUDIO_TIMESTAMP_JUMP_TICKS (5 * AUDIO_RTP_CLOCK_RATE) // 5s at Opus's mandated 48kHz RTP clock
 
 #define AUDIO_OUT_BUFFER_COUNT      4
 #define AUDIO_OUT_BUFFER_DATA_SIZE  (AUDIO_SAMPLES_PER_FRAME * AUDIO_CHANNELS * (int)sizeof(s16))
@@ -68,21 +87,94 @@ uint32_t audioGetConcealedFrameCount(void)
     return s_audioConcealedFrameCount;
 }
 
-// Internet mode only (Wi-Fi keeps its 0.2.4 behaviour): live playback instead of playing everything.
-// Over mobile data the audio fell further behind with every hiccup, for two reasons:
-//  - reordering: 3 arriving before 2 concealed 2, then 2 was played as well (the "large gap" path,
-//    resyncing backwards), and 4 concealed 2..3 once more - +40ms of audio per swap, for good;
-//  - bursts: after a stall the held-back datagrams arrive at once, and submitPcm waited for a free
-//    buffer for each, so the delay of the stall stayed in the queue.
-// Now a datagram behind the last one played is dropped (it was concealed already), and a frame that
-// finds every out buffer busy (~60-80ms queued) is dropped instead of waited for.
-static bool s_livePlayback = false;
+// Live playback applies in every mode now (Wi-Fi used to keep playing late/duplicate frames
+// backwards): a datagram behind the last one played was already concealed or is a duplicate, so
+// replaying it only adds delay. submitPcm waits only a bounded 25ms for a slot, so a post-stall
+// burst can't park the stall's delay in the out queue.
 static uint32_t s_audioDroppedLate = 0;
 static uint32_t s_audioDroppedBacklog = 0;
+static uint32_t s_audioDroppedInvalid = 0;
+static uint32_t s_driftDropped = 0;
+
+static u64 s_lastDataTick = 0; // updated on every received datagram; read by the watchdog/heartbeat
+
+// Per-category throttles for packet-hot-path logging.
+typedef struct
+{
+    u64 lastTick;
+    uint32_t count;
+} AudioLogThrottle;
+
+static bool audioLogThrottleAllow(AudioLogThrottle *t)
+{
+    t->count++;
+    u64 now = armGetSystemTick();
+    if (t->lastTick == 0 || (t->count % AUDIO_LOG_EVERY_EVENTS) == 0 ||
+        armTicksToNs(now - t->lastTick) >= AUDIO_LOG_RATE_LIMIT_NS)
+    {
+        t->lastTick = now;
+        return true;
+    }
+    return false;
+}
+
+static AudioLogThrottle s_lateLog;
+static AudioLogThrottle s_gapLog;
+static AudioLogThrottle s_opusFailLog;
+static AudioLogThrottle s_rtpInvalidLog;
+static AudioLogThrottle s_streamRestartLog;
+static AudioLogThrottle s_backlogLog;
 
 static AudioOutBuffer s_outBuffers[AUDIO_OUT_BUFFER_COUNT];
 static u8 *s_outBufferData[AUDIO_OUT_BUFFER_COUNT];
 static bool s_outBufferInFlight[AUDIO_OUT_BUFFER_COUNT];
+
+// Per-session stream tracking: sequence state plus the SSRC/timestamp used to notice a host-side
+// stream restart (new SSRC, or a >5s jump in the 48kHz timestamp) so a restarted stream resyncs
+// instead of looking like a huge loss/reorder.
+typedef struct
+{
+    bool haveLastSeq;
+    u16 lastSeq;
+    bool haveStreamRef;
+    u32 lastSsrc;
+    u32 lastTimestamp;
+} AudioStreamState;
+
+static int audioInFlightLevel(void)
+{
+    int level = 0;
+    for (int i = 0; i < AUDIO_OUT_BUFFER_COUNT; i++)
+        if (s_outBufferInFlight[i])
+            level++;
+    return level;
+}
+
+// Remote control STATS (control/remote.c). Same plain-word reads as the getters above; the in-flight
+// level is a snapshot of the audout slots and is allowed to be momentarily stale.
+void audioGetRemoteStats(uint32_t *inflight, uint32_t *late, uint32_t *backlog,
+                         uint32_t *concealed, uint32_t *driftDropped, uint32_t *reconnects)
+{
+    if (inflight != NULL)
+        *inflight = (uint32_t)audioInFlightLevel();
+    if (late != NULL)
+        *late = s_audioDroppedLate;
+    if (backlog != NULL)
+        *backlog = s_audioDroppedBacklog;
+    if (concealed != NULL)
+        *concealed = s_audioConcealedFrameCount;
+    if (driftDropped != NULL)
+        *driftDropped = s_driftDropped;
+    if (reconnects != NULL)
+        *reconnects = s_audioReconnectCount;
+}
+
+static void dropInvalidDatagram(void)
+{
+    s_audioDroppedInvalid++;
+    if (audioLogThrottleAllow(&s_rtpInvalidLog))
+        logWrite("audio", "dropped non-audio/invalid RTP datagram (%u so far)", s_audioDroppedInvalid);
+}
 
 bool audioInit(void)
 {
@@ -129,100 +221,162 @@ bool audioInit(void)
     return true;
 }
 
+// Reclaims any audout buffers that finished playing (clears their in-flight flag). Shared by the
+// initial submit attempt and the bounded-wait loop below.
+static void reclaimReleasedBuffers(void)
+{
+    AudioOutBuffer *released = NULL;
+    u32 releasedCount = 0;
+    audoutGetReleasedAudioOutBuffer(&released, &releasedCount);
+    for (AudioOutBuffer *b = released; b != NULL; b = b->next)
+    {
+        for (int i = 0; i < AUDIO_OUT_BUFFER_COUNT; i++)
+            if (&s_outBuffers[i] == b)
+                s_outBufferInFlight[i] = false;
+    }
+}
+
+static int findFreeSlot(void)
+{
+    for (int i = 0; i < AUDIO_OUT_BUFFER_COUNT; i++)
+        if (!s_outBufferInFlight[i])
+            return i;
+    return -1;
+}
+
 // Reclaims any audout buffers that finished playing, then submits pcm for playback in a free
-// slot. AUDIO_OUT_BUFFER_COUNT * 20ms = 80ms of buffering headroom means a free slot should
-// normally appear within a millisecond or two; if audout is genuinely falling behind, waits
-// briefly rather than dropping this frame immediately.
+// slot. Bounded wait, not non-blocking and not unbounded: under CPU load this thread can be
+// scheduled a few ms late while the queue is momentarily full, and dropping the frame immediately
+// produced short ~20ms holes that real hardware hears as a crackly/loose-jack stutter. So wait up
+// to AUDIO_SUBMIT_WAIT_MS (a hair over one 20ms frame) for a slot to free, then drop rather than
+// sleep further - waiting without a bound is what used to convert a network stall into permanent
+// playback delay (each held-back datagram waited its turn in the queue).
 static bool submitPcm(const s16 *pcm, u32 sampleCount)
 {
-    for (int attempt = 0; attempt < 50; attempt++)
+    reclaimReleasedBuffers();
+    int slot = findFreeSlot();
+
+    for (int waitedMs = 0; slot < 0 && waitedMs < AUDIO_SUBMIT_WAIT_MS; waitedMs++)
     {
-        AudioOutBuffer *released = NULL;
-        u32 releasedCount = 0;
-        audoutGetReleasedAudioOutBuffer(&released, &releasedCount);
-        for (AudioOutBuffer *b = released; b != NULL; b = b->next)
-        {
-            for (int i = 0; i < AUDIO_OUT_BUFFER_COUNT; i++)
-                if (&s_outBuffers[i] == b)
-                    s_outBufferInFlight[i] = false;
-        }
-
-        int slot = -1;
-        for (int i = 0; i < AUDIO_OUT_BUFFER_COUNT; i++)
-        {
-            if (!s_outBufferInFlight[i]) { slot = i; break; }
-        }
-
-        if (slot >= 0)
-        {
-            size_t dataSize = (size_t)sampleCount * AUDIO_CHANNELS * sizeof(s16);
-            memcpy(s_outBufferData[slot], pcm, dataSize);
-            // CPU writes to this buffer aren't guaranteed visible to the audio service until
-            // flushed - matches the devkitPro hwopus-decoder example's use of the same call
-            // before handing a written buffer off.
-            armDCacheFlush(s_outBufferData[slot], dataSize);
-
-            s_outBuffers[slot].next = NULL;
-            s_outBuffers[slot].buffer = s_outBufferData[slot];
-            s_outBuffers[slot].buffer_size = AUDIO_OUT_BUFFER_SIZE;
-            s_outBuffers[slot].data_size = dataSize;
-            s_outBuffers[slot].data_offset = 0;
-
-            if (R_FAILED(audoutAppendAudioOutBuffer(&s_outBuffers[slot])))
-                return false;
-
-            s_outBufferInFlight[slot] = true;
-            return true;
-        }
-
-        if (s_livePlayback)
-        {
-            if (s_audioDroppedBacklog++ % 50 == 0)
-                logWrite("audio", "playback queue full - dropping to stay live (%u so far)", s_audioDroppedBacklog);
-            return false;
-        }
         svcSleepThread(1000000ULL); // 1ms
+        reclaimReleasedBuffers();
+        slot = findFreeSlot();
     }
 
-    return false; // every buffer still in flight after ~50ms - drop this frame
+    if (slot < 0)
+    {
+        s_audioDroppedBacklog++;
+        if (audioLogThrottleAllow(&s_backlogLog))
+            logWrite("audio", "playback queue full after %dms - dropping to stay live (%u so far)",
+                AUDIO_SUBMIT_WAIT_MS, s_audioDroppedBacklog);
+        return false;
+    }
+
+    size_t dataSize = (size_t)sampleCount * AUDIO_CHANNELS * sizeof(s16);
+    memcpy(s_outBufferData[slot], pcm, dataSize);
+    // CPU writes to this buffer aren't guaranteed visible to the audio service until
+    // flushed - matches the devkitPro hwopus-decoder example's use of the same call
+    // before handing a written buffer off.
+    armDCacheFlush(s_outBufferData[slot], dataSize);
+
+    s_outBuffers[slot].next = NULL;
+    s_outBuffers[slot].buffer = s_outBufferData[slot];
+    s_outBuffers[slot].buffer_size = AUDIO_OUT_BUFFER_SIZE;
+    s_outBuffers[slot].data_size = dataSize;
+    s_outBuffers[slot].data_offset = 0;
+
+    if (R_FAILED(audoutAppendAudioOutBuffer(&s_outBuffers[slot])))
+        return false;
+
+    s_outBufferInFlight[slot] = true;
+    return true;
 }
 
 // Decodes and plays one already-received RTP-ish unit (header+prefix+Opus payload), handling PLC
 // for any sequence-number gap since the last one.
-static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, bool *haveLastSeq, u16 *lastSeq, s16 *pcm)
+static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, AudioStreamState *st, s16 *pcm)
 {
     if (len < RTP_UNIT_HEADER_SIZE)
-        return; // too short to even hold the header - drop
+    {
+        dropInvalidDatagram(); // too short to even hold the header
+        return;
+    }
 
     u16 payloadLength = ((u16)unit[12] << 8) | unit[13];
     if (RTP_UNIT_HEADER_SIZE + payloadLength > len)
-        return; // length prefix disagrees with what actually arrived - drop rather than read OOB
+    {
+        dropInvalidDatagram(); // length prefix disagrees with what actually arrived - read OOB otherwise
+        return;
+    }
+
+    // Header sanity: V must be 2 and the payload type must be this app's Opus PT. A stray datagram
+    // from another sender on this port (or plain garbage) is dropped before it can touch seq/SSRC.
+    if ((unit[0] & 0xC0) != 0x80 || (unit[1] & 0x7F) != AUDIO_RTP_PAYLOAD_TYPE)
+    {
+        dropInvalidDatagram();
+        return;
+    }
 
     u16 seq = ((u16)unit[RTP_SEQ_OFFSET] << 8) | unit[RTP_SEQ_OFFSET + 1];
+    u32 timestamp = ((u32)unit[AUDIO_TIMESTAMP_OFFSET] << 24) |
+                    ((u32)unit[AUDIO_TIMESTAMP_OFFSET + 1] << 16) |
+                    ((u32)unit[AUDIO_TIMESTAMP_OFFSET + 2] << 8) |
+                    (u32)unit[AUDIO_TIMESTAMP_OFFSET + 3];
+    u32 ssrc = ((u32)unit[AUDIO_SSRC_OFFSET] << 24) |
+               ((u32)unit[AUDIO_SSRC_OFFSET + 1] << 16) |
+               ((u32)unit[AUDIO_SSRC_OFFSET + 2] << 8) |
+               (u32)unit[AUDIO_SSRC_OFFSET + 3];
     const uint8_t *opusPayload = unit + RTP_UNIT_HEADER_SIZE;
 
-    // Opus's own packet-loss concealment synthesizes plausible audio for a missing frame instead
-    // of a gap or a naive repeat - AudioCaptureSender.cs's doc comment explicitly says the
-    // client's RTP jitter buffer/Opus PLC is what's meant to absorb gaps, not a host-side retry.
-    // A sequence-number gap here is exactly that signal.
-    if (s_livePlayback && *haveLastSeq)
+    // A new SSRC (host restarted its packetizer) or a >5s timestamp jump on the same SSRC means
+    // the sequence stream is discontinuous for reasons other than loss: drop seq state and reset
+    // the decoder instead of concealing a huge gap or replaying the new stream's early frames.
+    int32_t tsDelta = 0;
+    bool streamRestarted = false;
+    if (st->haveStreamRef)
     {
-        int16_t ahead = (int16_t)(u16)(seq - *lastSeq);
-        if (ahead <= 0 && ahead > -AUDIO_MAX_PLC_FRAMES_PER_GAP)
+        tsDelta = (int32_t)(timestamp - st->lastTimestamp);
+        if (ssrc != st->lastSsrc)
+            streamRestarted = true;
+        else if (tsDelta > AUDIO_TIMESTAMP_JUMP_TICKS || tsDelta < -AUDIO_TIMESTAMP_JUMP_TICKS)
+            streamRestarted = true;
+    }
+
+    if (streamRestarted)
+    {
+        st->haveLastSeq = false;
+        st->lastSeq = 0;
+        opus_decoder_ctl(s_opusDecoder, OPUS_RESET_STATE);
+        if (audioLogThrottleAllow(&s_streamRestartLog))
+            logWrite("audio", "audio stream restarted (SSRC %08x, ts jump %d) - resyncing",
+                (unsigned)ssrc, (int)tsDelta);
+    }
+    st->haveStreamRef = true;
+    st->lastSsrc = ssrc;
+    st->lastTimestamp = timestamp;
+
+    // Duplicate or late (its gap was already concealed): playing it now only adds delay. This is
+    // not a loss, so leave the seq state and the concealment counter untouched.
+    if (st->haveLastSeq)
+    {
+        int16_t ahead = (int16_t)(u16)(seq - st->lastSeq);
+        if (ahead <= 0)
         {
-            // Late (concealed when its gap showed) or a duplicate: playing it now only adds delay.
-            // Not a loss after all - the host's adaptive bitrate reads concealment as link trouble.
-            if (ahead < 0 && s_audioConcealedFrameCount > 0)
-                s_audioConcealedFrameCount--;
-            if (s_audioDroppedLate++ % 50 == 0)
-                logWrite("audio", "late datagram (seq %u after %u) dropped (%u so far)", seq, *lastSeq, s_audioDroppedLate);
+            s_audioDroppedLate++;
+            if (audioLogThrottleAllow(&s_lateLog))
+                logWrite("audio", "late/duplicate datagram (seq %u after %u) dropped (%u so far)",
+                    seq, st->lastSeq, s_audioDroppedLate);
             return;
         }
     }
 
-    if (*haveLastSeq)
+    // Opus's own packet-loss concealment synthesizes plausible audio for a missing frame instead
+    // of a gap or a naive repeat - AudioCaptureSender.cs's doc comment explicitly says the
+    // client's RTP jitter buffer/Opus PLC is what's meant to absorb gaps, not a host-side retry.
+    // A sequence-number gap here is exactly that signal - but only a short one.
+    if (st->haveLastSeq)
     {
-        u16 missing = (u16)(seq - *lastSeq - 1);
+        u16 missing = (u16)(seq - st->lastSeq - 1);
         if (missing > 0 && missing <= AUDIO_MAX_PLC_FRAMES_PER_GAP)
         {
             for (u16 i = 0; i < missing; i++)
@@ -234,15 +388,21 @@ static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, bool *h
                     s_audioConcealedFrameCount++;
                 }
             }
-            logWrite("audio", "concealed %u missing frame(s) (seq %u -> %u)", missing, *lastSeq, seq);
+            if (audioLogThrottleAllow(&s_gapLog))
+                logWrite("audio", "concealed %u missing frame(s) (seq %u -> %u)", missing, st->lastSeq, seq);
         }
         else if (missing > AUDIO_MAX_PLC_FRAMES_PER_GAP)
         {
-            logWrite("audio", "large sequence gap (%u frames, seq %u -> %u) - not concealing, resyncing", missing, *lastSeq, seq);
+            // A gap this large is a real dropout, not jitter: PLC would smear it into a long
+            // synthetic burst. Reset the decoder and resync on the next real frame instead.
+            opus_decoder_ctl(s_opusDecoder, OPUS_RESET_STATE);
+            if (audioLogThrottleAllow(&s_gapLog))
+                logWrite("audio", "large sequence gap (%u frames, seq %u -> %u) - reset decoder, resyncing",
+                    missing, st->lastSeq, seq);
         }
     }
-    *lastSeq = seq;
-    *haveLastSeq = true;
+    st->lastSeq = seq;
+    st->haveLastSeq = true;
 
     int decodedSamples = opus_decode(s_opusDecoder, opusPayload, payloadLength, pcm, AUDIO_SAMPLES_PER_FRAME, 0);
     if (decodedSamples > 0)
@@ -250,11 +410,21 @@ static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, bool *h
         submitPcm(pcm, (u32)decodedSamples);
         (*framesDecoded)++;
         if (*framesDecoded % AUDIO_HEARTBEAT_EVERY_FRAMES == 0)
-            logWrite("audio", "connection stable - %u frames decoded", *framesDecoded);
+        {
+            u64 now = armGetSystemTick();
+            u64 ageNs = s_lastDataTick != 0 ? armTicksToNs(now - s_lastDataTick) : 0;
+            logWrite("audio",
+                "connection stable - %u frames decoded, inFlight=%d, driftDropped=%u, "
+                "late=%u, backlog=%u, dataAge=%llums",
+                *framesDecoded, audioInFlightLevel(), s_driftDropped,
+                s_audioDroppedLate, s_audioDroppedBacklog,
+                (unsigned long long)(ageNs / 1000000ULL));
+        }
     }
     else
     {
-        logWrite("audio", "opus_decode failed: %s", opus_strerror(decodedSamples));
+        if (audioLogThrottleAllow(&s_opusFailLog))
+            logWrite("audio", "opus_decode failed: %s", opus_strerror(decodedSamples));
     }
 }
 
@@ -302,18 +472,23 @@ static void runStreamSession(void)
 
     // This socket has no userspace buffering of its own (as video.c's socket now too) - it relies
     // entirely on the OS's own receive buffer to absorb this thread being briefly scheduled late
-    // (e.g. while video.c's decode/transfer is CPU-heavy on another thread). 64KB is ~4s of this
-    // stream's audio (OpusBitrateBps=128000) - generous headroom against a transient stall without
-    // the runaway-latency problem a multi-second buffer caused on the video side.
-    s_livePlayback = settingsGetConnectionMode() == SettingsConnection_Internet;
-    int rcvBufSize = 65536;
-    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBufSize, sizeof(rcvBufSize));
+    // (e.g. while video.c's decode/transfer is CPU-heavy on another thread). 16KB is ~0.5s of this
+    // stream's audio (OpusBitrateBps=128000): enough for a transient stall, small enough that a
+    // sustained surplus can't build into multi-second latency (see the drift controller below).
+    int rcvBufSize = AUDIO_RCVBUF_SIZE;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBufSize, sizeof(rcvBufSize)) != 0)
+        logWrite("audio", "setsockopt(SO_RCVBUF) failed (errno %d)", errno);
+    int effectiveRcvBuf = 0;
+    socklen_t rcvBufLen = sizeof(effectiveRcvBuf);
+    if (getsockopt(sock, SOL_SOCKET, SO_RCVBUF, &effectiveRcvBuf, &rcvBufLen) == 0)
+        logWrite("audio", "audio socket SO_RCVBUF = %d bytes", effectiveRcvBuf);
 
     uint8_t datagram[AUDIO_DATAGRAM_BUFFER_SIZE];
     s16 pcm[AUDIO_SAMPLES_PER_FRAME * AUDIO_CHANNELS];
     u32 framesDecoded = 0;
-    bool haveLastSeq = false;
-    u16 lastSeq = 0;
+    AudioStreamState streamState = {0};
+    bool watchdogLogged = false;
+    s_lastDataTick = armGetSystemTick();
 
     // appIsRunning(), never appletMainLoop(): this runs on the audio thread, and appletMainLoop()
     // here used to race the main thread for the applet's exit request - see common/appstate.
@@ -328,13 +503,31 @@ static void runStreamSession(void)
             // treated identically to a timeout, which meant a real error would spin this loop
             // calling recv() as fast as possible forever instead of ever breaking out to reconnect.
             if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                // Watchdog: if the stream has gone quiet for 3s, say so once and reset seq state so
+                // the next datagram (after the host resumes) resyncs cleanly rather than looking
+                // like a huge loss. s_audioReconnectCount is diagnostic only - the host doesn't use
+                // it to make decisions.
+                u64 now = armGetSystemTick();
+                if (!watchdogLogged && s_lastDataTick != 0 &&
+                    armTicksToNs(now - s_lastDataTick) > AUDIO_WATCHDOG_TIMEOUT_NS)
+                {
+                    watchdogLogged = true;
+                    logWrite("audio", "no audio data for 3s - resetting stream state");
+                    streamState.haveLastSeq = false;
+                    opus_decoder_ctl(s_opusDecoder, OPUS_RESET_STATE);
+                    s_audioReconnectCount++;
+                }
                 continue;
+            }
 
             logWrite("audio", "recv() failed (errno %d) after %u frames - reconnecting", errno, framesDecoded);
             break;
         }
 
-        handleUnit(datagram, (int)received, &framesDecoded, &haveLastSeq, &lastSeq, pcm);
+        s_lastDataTick = armGetSystemTick();
+        watchdogLogged = false;
+        handleUnit(datagram, (int)received, &framesDecoded, &streamState, pcm);
     }
 
     close(sock);
@@ -352,6 +545,10 @@ bool audioStart(void)
     {
         logWrite("audio", "waiting for audio stream on port %d...", SOLARNX_AUDIO_PORT);
         runStreamSession();
+        // runStreamSession() also returns when the app is exiting - don't count that as a
+        // reconnect or sleep a second before the loop notices and breaks.
+        if (!appIsRunning())
+            break;
         s_audioReconnectCount++;
         svcSleepThread(AUDIO_RECONNECT_DELAY_NS);
     }
@@ -361,6 +558,15 @@ bool audioStart(void)
 
 void audioExit(void)
 {
+    // Stop playback and tear down audout before releasing the buffers it may still reference -
+    // freeing them while the audio service could still read them is a use-after-free.
+    if (s_audoutReady)
+    {
+        audoutStopAudioOut();
+        audoutExit();
+        s_audoutReady = false;
+    }
+
     if (s_opusDecoder != NULL)
     {
         opus_decoder_destroy(s_opusDecoder);
@@ -374,12 +580,6 @@ void audioExit(void)
             free(s_outBufferData[i]);
             s_outBufferData[i] = NULL;
         }
-    }
-
-    if (s_audoutReady)
-    {
-        audoutStopAudioOut();
-        audoutExit();
-        s_audoutReady = false;
+        s_outBufferInFlight[i] = false;
     }
 }
