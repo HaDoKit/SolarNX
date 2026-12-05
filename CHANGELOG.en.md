@@ -8,17 +8,20 @@ versions: install the same version on the PC and on the Switch.
 
 ## [0.2.15-alpha] — 2026-12-04
 
-- Fixed: crackle during gameplay. The Switch client's audout-queue "drift" controller treated a
-  completely full 4-slot queue (80 ms buffer) as overflow and dropped one whole frame every 500 ms -
-  about 4% of the audio - which was audible as constant crackle. The controller was removed; genuine
-  overflow is already covered by the bounded 25 ms submit wait and the backlog counter.
-- Improved: Opus audio bitrate raised from 128 to 160 kbps - comfortably transparent for game audio
-  and still only about 2% of the video stream.
-- Fixed: enabling AudioDebugRecordToFile no longer disables audio streaming (it used to skip
-  encoding/sending entirely); the diagnostic WAV is now written alongside the real stream.
-- Improved: the audio sender prebuffers 60 ms and waits up to 10 ms for a complete 20 ms frame, so a
-  frame is never half-filled with silence in the middle (those seams are heard as crackle on real
-  hardware); the capture buffer level is now logged.
+- Fixed: in-game audio crackle. The Switch client's audout-queue "drift" controller treated a completely full 4-slot queue (80 ms) as overflow and dropped a whole frame every 500 ms — about 4% of the audio — which was audible as constant crackle. The controller was removed; genuine overflow is already covered by the bounded 25 ms submit wait and the backlog counter.
+- Improved: Opus audio 128 → 160 kbps; the sender prebuffers 60 ms and waits up to 10 ms for a complete 20 ms frame, so a frame is never half-filled with silence in the middle (those seams were audible as crackle); the capture buffer level is now logged.
+- Fixed: AudioDebugRecordToFile no longer disables audio streaming — the diagnostic WAV is written alongside the real stream.
+- Fixed: video stalls and artifacts on the client after packet loss — time-based reassembly expiry, a decoder watchdog (flush → request keyframe → reopen), decoder reopen on resolution change, a bounded frame size and throttled hot-path logging.
+- Fixed: audio robustness on the client — Opus PLC for short gaps, decoder reset on long gaps, late/duplicate datagram drop, RTP SSRC/timestamp validation, a 3 s stream watchdog and a larger receive buffer.
+- Fixed: client input — sixaxis cache, JoyLeft/JoyRight, SL/SR mapped to L/R, per-style vibration init, Minus-hold/Plus and touch suppression in the debug menu.
+- Fixed: HID reconnect loop — dead-connection detection via MSG_PEEK, poll-based config reads, non-blocking sends, one 232-byte HID datagram and no HID listener in Internet mode.
+- Added: SD-card logging on the Switch (sdmc:/switch/SolarNX/orbitnx.log) with a 16 KB in-memory ring buffer behind the LOGTAIL command.
+- Added: management channel on TCP 19004 (PING, STATS, LOGTAIL, LOGCLEAR, UPDATE_BEGIN/CHUNK/END, GET_VERSION).
+- Added: automatic Switch updates — the PC stages SolarNX-Switch.nro.new over TCP, verifies SHA-256 and, once the app is closed, applies it over FTP with a rename chain and rollback (it takes effect on the next launch); a 60-second check applies a staged update.
+- Improved: PC host robustness — atomic config and paired-device saves, global exception handlers with a synchronous log flush, optional ViGEm, force-disconnect on launch failure, a shadPS4 watchdog, safe shutdown and an asynchronous logger.
+- Improved: PC input — batched Xbox360 reports, precise stick range/rounding, DS4 center, an async touch queue with Release on stop, Guide-button chords and a thread-safe hub.
+- Improved: streaming quality — adaptive bitrate v2 (EWMA, 10 s minimum between changes, last-good rollback), adaptive FEC parity 10–35% instead of a fixed 20%, NVENC multipass quarter-res and clock-paced continuous audio with silence padding.
+- Changed: the Switch app no longer restarts itself — self-restart/chainloading could reboot the console and was removed; updates are applied on the next launch.
 
 ## [0.2.14-alpha] — 2026-12-04
 
