@@ -4,7 +4,7 @@
 // the full description). Every datagram is VIDEO_WIRE_HEADER_SIZE + VIDEO_WIRE_SHARD_SIZE bytes:
 //   0  u8  magic 0x53 ('S')         8  u32 frame number (starts random, +1 per frame)
 //   1  u8  version (2)             12  u32 frame size in bytes (Annex B, before padding)
-//   2  u8  flags (bit 0: keyframe, bit 1: H.265 - else H.264)
+//   2  u8  flags (bit 0: keyframe, bit 1: H.265 - else H.264, bit 2: intra refresh)
 //   3  u8  block index
 //   4  u8  block count
 //   5  u8  shard index in the block (data shards first, then parity)
@@ -21,3 +21,4 @@
 #define VIDEO_WIRE_VERSION 2 // 2 since the codec flag (0.2.4)
 #define VIDEO_WIRE_FLAG_KEYFRAME 0x01
 #define VIDEO_WIRE_FLAG_HEVC     0x02
+#define VIDEO_WIRE_FLAG_INTRA_REFRESH 0x04 // a lost frame heals by itself - keep decoding

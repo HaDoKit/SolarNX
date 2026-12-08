@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../network/network.h"
+#include "../transport/transport.h"
 #include "../settings/settings.h"
 #include "../common/logger/logger.h"
 #include "../common/appstate/appstate.h"
@@ -47,15 +48,22 @@
 #define AUDIO_RECONNECT_DELAY_NS     1000000000ULL // 1s
 #define AUDIO_HEARTBEAT_EVERY_FRAMES 250u           // ~5s at 50 frames/s (20ms frames)
 
-#define AUDIO_RCVBUF_SIZE            16384    // ~0.5s at the host's 128kbps target - see runStreamSession
+#define AUDIO_RCVBUF_SIZE            65536    // room for the ~330kbit/s redundant stream - see runStreamSession
 #define AUDIO_WATCHDOG_TIMEOUT_NS    3000000000ULL // 3s without a datagram means the stream stalled
 #define AUDIO_SUBMIT_WAIT_MS         25       // bounded wait for a free audout slot - absorbs micro-jitter, not backlog
 
+// Playback takes datagrams only as fast as it plays them, so a burst after a network stall never
+// drains by itself. Left in the socket it filled all 64KB, the OS dropped new datagrams, and the
+// PLC for each hole (time without reading) made the next hole one buffer-length later. So the
+// socket is emptied into this queue, and a backlog above MAX frames is cut back to KEEP.
+#define AUDIO_QUEUE_CAPACITY         64
+#define AUDIO_BACKLOG_MAX_FRAMES     10       // 200ms
+#define AUDIO_BACKLOG_KEEP_FRAMES    4        // 80ms
+
 // No level-based drift-drop controller: a completely full audout queue (all 4 slots in flight,
 // 80ms buffered) is the NORMAL steady state of a healthy stream. Dropping at level 4 fired every
-// 500ms and discarded ~4% of the audio continuously, which was audible as crackle. Genuine
-// overflow is already covered by submitPcm's bounded 25ms wait plus the s_audioDroppedBacklog
-// counter, and the queue depth is capped at 4 buffers so latency cannot grow.
+// 500ms and discarded ~4% of the audio continuously, which was audible as crackle. A backlog of
+// received datagrams is a different thing and is bounded by trimBacklog.
 #define AUDIO_LOG_RATE_LIMIT_NS             1000000000ULL // hot-path logs at most once per second
 #define AUDIO_LOG_EVERY_EVENTS              50u
 
@@ -92,11 +100,23 @@ uint32_t audioGetConcealedFrameCount(void)
 // replaying it only adds delay. submitPcm waits only a bounded 25ms for a slot, so a post-stall
 // burst can't park the stall's delay in the out queue.
 static uint32_t s_audioDroppedLate = 0;
+static uint32_t s_audioDuplicates = 0; // redundant copies of the last played frame - expected, not a fault
 static uint32_t s_audioDroppedBacklog = 0;
 static uint32_t s_audioDroppedInvalid = 0;
 static uint32_t s_driftDropped = 0;
 
 static u64 s_lastDataTick = 0; // updated on every received datagram; read by the watchdog/heartbeat
+
+typedef struct
+{
+    int length;
+    uint8_t data[AUDIO_DATAGRAM_BUFFER_SIZE];
+} AudioDatagram;
+
+static AudioDatagram s_queue[AUDIO_QUEUE_CAPACITY]; // audio thread only
+static uint32_t s_audioReceived = 0;
+static uint32_t s_audioTrimmed = 0; // frames skipped to stay live
+static int s_audioQueuePeak = 0;    // since the last heartbeat
 
 // Per-category throttles for packet-hot-path logging.
 typedef struct
@@ -356,15 +376,23 @@ static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, AudioSt
     st->lastTimestamp = timestamp;
 
     // Duplicate or late (its gap was already concealed): playing it now only adds delay. This is
-    // not a loss, so leave the seq state and the concealment counter untouched.
+    // not a loss, so leave the seq state and the concealment counter untouched. The host sends
+    // every datagram twice, time-shifted (frame N-1 is resent just before frame N), so an exact
+    // duplicate of the last played seq is the normal case when the original arrived: count it
+    // silently. If the original was lost, the copy is ahead of lastSeq and plays normally.
     if (st->haveLastSeq)
     {
         int16_t ahead = (int16_t)(u16)(seq - st->lastSeq);
-        if (ahead <= 0)
+        if (ahead == 0)
+        {
+            s_audioDuplicates++;
+            return;
+        }
+        if (ahead < 0)
         {
             s_audioDroppedLate++;
             if (audioLogThrottleAllow(&s_lateLog))
-                logWrite("audio", "late/duplicate datagram (seq %u after %u) dropped (%u so far)",
+                logWrite("audio", "late datagram (seq %u after %u) dropped (%u so far)",
                     seq, st->lastSeq, s_audioDroppedLate);
             return;
         }
@@ -413,18 +441,59 @@ static void handleUnit(const uint8_t *unit, int len, u32 *framesDecoded, AudioSt
         {
             u64 now = armGetSystemTick();
             u64 ageNs = s_lastDataTick != 0 ? armTicksToNs(now - s_lastDataTick) : 0;
+            // fwd/fwdFail are the Internet transport's loopback hand-over (0 on Wi-Fi): fwd running
+            // ahead of rx means datagrams are lost inside the Switch, not on the network.
+            uint32_t forwarded, forwardFailed;
+            transportGetForwardStats(&forwarded, &forwardFailed);
             logWrite("audio",
                 "connection stable - %u frames decoded, inFlight=%d, driftDropped=%u, "
-                "late=%u, backlog=%u, dataAge=%llums",
+                "late=%u, dup=%u, backlog=%u, dataAge=%llums, rx=%u, trimmed=%u, queuePeak=%d, "
+                "fwd=%u, fwdFail=%u",
                 *framesDecoded, audioInFlightLevel(), s_driftDropped,
-                s_audioDroppedLate, s_audioDroppedBacklog,
-                (unsigned long long)(ageNs / 1000000ULL));
+                s_audioDroppedLate, s_audioDuplicates, s_audioDroppedBacklog,
+                (unsigned long long)(ageNs / 1000000ULL), s_audioReceived, s_audioTrimmed,
+                s_audioQueuePeak, forwarded, forwardFailed);
+            s_audioQueuePeak = 0;
         }
     }
     else
     {
         if (audioLogThrottleAllow(&s_opusFailLog))
             logWrite("audio", "opus_decode failed: %s", opus_strerror(decodedSamples));
+    }
+}
+
+static u16 datagramSeq(const AudioDatagram *d)
+{
+    return (u16)(((u16)d->data[RTP_SEQ_OFFSET] << 8) | d->data[RTP_SEQ_OFFSET + 1]);
+}
+
+// Skips the oldest queued frames when more than AUDIO_BACKLOG_MAX_FRAMES wait. The sequence state
+// moves along with them, so the skipped frames are not concealed afterwards.
+static void trimBacklog(int *head, int *count, AudioStreamState *st)
+{
+    if (*count < 2)
+        return;
+    const AudioDatagram *newest = &s_queue[(*head + *count - 1) % AUDIO_QUEUE_CAPACITY];
+    int limit = AUDIO_BACKLOG_MAX_FRAMES;
+    while (*count > 1)
+    {
+        const AudioDatagram *oldest = &s_queue[*head];
+        if (oldest->length < RTP_UNIT_HEADER_SIZE || newest->length < RTP_UNIT_HEADER_SIZE ||
+            memcmp(oldest->data + AUDIO_SSRC_OFFSET, newest->data + AUDIO_SSRC_OFFSET, 4) != 0)
+            return;
+        u16 seq = datagramSeq(oldest);
+        if ((int16_t)(u16)(datagramSeq(newest) - seq) <= limit)
+            return;
+        limit = AUDIO_BACKLOG_KEEP_FRAMES - 1;
+        if (!st->haveLastSeq || (int16_t)(u16)(seq - st->lastSeq) > 0)
+        {
+            st->lastSeq = seq;
+            st->haveLastSeq = true;
+            s_audioTrimmed++;
+        }
+        *head = (*head + 1) % AUDIO_QUEUE_CAPACITY;
+        (*count)--;
     }
 }
 
@@ -470,11 +539,9 @@ static void runStreamSession(void)
     tv.tv_usec = AUDIO_RECV_TIMEOUT_US;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    // This socket has no userspace buffering of its own (as video.c's socket now too) - it relies
-    // entirely on the OS's own receive buffer to absorb this thread being briefly scheduled late
-    // (e.g. while video.c's decode/transfer is CPU-heavy on another thread). 16KB is ~0.5s of this
-    // stream's audio (OpusBitrateBps=128000): enough for a transient stall, small enough that a
-    // sustained surplus can't build into multi-second latency (see the drift controller below).
+    // The OS buffer only has to cover this thread being away between two reads (a playback wait,
+    // a run of PLC frames, video.c hogging the CPU): the loop below empties it into s_queue. With
+    // the host's time-shifted redundancy the stream is ~330kbit/s, so 64KB is about a second.
     int rcvBufSize = AUDIO_RCVBUF_SIZE;
     if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBufSize, sizeof(rcvBufSize)) != 0)
         logWrite("audio", "setsockopt(SO_RCVBUF) failed (errno %d)", errno);
@@ -483,7 +550,7 @@ static void runStreamSession(void)
     if (getsockopt(sock, SOL_SOCKET, SO_RCVBUF, &effectiveRcvBuf, &rcvBufLen) == 0)
         logWrite("audio", "audio socket SO_RCVBUF = %d bytes", effectiveRcvBuf);
 
-    uint8_t datagram[AUDIO_DATAGRAM_BUFFER_SIZE];
+    int head = 0, count = 0;
     s16 pcm[AUDIO_SAMPLES_PER_FRAME * AUDIO_CHANNELS];
     u32 framesDecoded = 0;
     AudioStreamState streamState = {0};
@@ -494,8 +561,22 @@ static void runStreamSession(void)
     // here used to race the main thread for the applet's exit request - see common/appstate.
     while (appIsRunning())
     {
-        ssize_t received = recv(sock, datagram, sizeof(datagram), 0);
-        if (received < 0)
+        // Empty the socket; block (up to SO_RCVTIMEO) only when there is nothing left to play.
+        ssize_t received = 0;
+        while (count < AUDIO_QUEUE_CAPACITY)
+        {
+            AudioDatagram *slot = &s_queue[(head + count) % AUDIO_QUEUE_CAPACITY];
+            received = recv(sock, slot->data, sizeof(slot->data), count == 0 ? 0 : MSG_DONTWAIT);
+            if (received < 0)
+                break;
+            slot->length = (int)received;
+            count++;
+            s_audioReceived++;
+            s_lastDataTick = armGetSystemTick();
+            watchdogLogged = false;
+        }
+
+        if (count == 0)
         {
             // SO_RCVTIMEO expiring with nothing received also comes back as -1 with errno
             // EAGAIN/EWOULDBLOCK - that's the common idle case while waiting for a stream, not a
@@ -525,9 +606,12 @@ static void runStreamSession(void)
             break;
         }
 
-        s_lastDataTick = armGetSystemTick();
-        watchdogLogged = false;
-        handleUnit(datagram, (int)received, &framesDecoded, &streamState, pcm);
+        if (count > s_audioQueuePeak)
+            s_audioQueuePeak = count;
+        trimBacklog(&head, &count, &streamState);
+        handleUnit(s_queue[head].data, s_queue[head].length, &framesDecoded, &streamState, pcm);
+        head = (head + 1) % AUDIO_QUEUE_CAPACITY;
+        count--;
     }
 
     close(sock);

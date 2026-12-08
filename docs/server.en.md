@@ -3,12 +3,12 @@
 # Server for playing over the internet (experimental)
 
 SolarNX Rendezvous is a small server you run on your own VPS (or any machine with a public IP
-address). With it, Internet mode works **without port forwarding**: the server introduces the PC and
+address). With it, playing over the internet works **without port forwarding**: the server introduces the PC and
 the Switch to each other, and from then on they talk directly.
 
 How it works:
 
-1. In Internet mode, the PC registers on the server under its **ID** (8 characters, shown in the PC's
+1. In Auto or Internet mode, the PC registers on the server under its **ID** (8 characters, shown in the PC's
    settings).
 2. The Switch asks the server for the PC's address by that ID. The server tells the Switch the PC's
    public address and tells the PC the Switch's.
@@ -88,28 +88,31 @@ variables or as command-line options. Command-line options win over variables, v
 
 ## Connecting the PC and the Switch
 
-1. **PC:** Settings → Connection → mode **Internet
-   (experimental)**. In **Rendezvous server** enter
+1. **PC:** Settings → Connection → mode **Auto (recommended)**. In **Rendezvous server** enter
    the server address (`example.com` or `example.com:19020`), in **Server key** the
-   key. Note the **This PC's ID**. Turn streaming on; the PC registers on the server.
-2. **Switch:** main menu → **X** → Settings: **Mode** Internet, **Server** the server address,
-   **Server key** the key, **PC ID** the ID from the PC. Restart SolarNX on the Switch.
-3. **Pairing** (once): Pair Switch on the PC, "Pair with this PC" on the Switch,
-   compare the 6-digit code. After pairing the PC ID is remembered by itself.
+   key. Turn streaming on; the PC registers on the server.
+2. **Pairing** (once), with the Switch on the same home network as the PC: Pair Switch on the PC,
+   "Pair with this PC" on the Switch, compare the 6-digit code. The PC then sends the Switch the server,
+   key and PC ID by itself (encrypted) - nothing has to be typed on the Switch.
+
+If the Switch can't find the PC on the local network, enter them by hand: main menu → **X** → Settings:
+**Server** the server address, **Server key** the key, **PC ID** the **This PC's ID** shown on the PC.
+Then pair.
 
 No port forwarding on the PC's router is needed in this setup. The Switch's "PC address" field isn't
-used while a server is set.
+used while a server is set. In Auto mode the server is only needed away from home: at home the Switch
+streams over Wi-Fi.
 
 ## If it doesn't connect
 
-The "X  Internet: …" line in the Switch menu tells why:
+The status line in the Switch menu tells why:
 
 | Message | What to do |
 |---|---|
 | server address not found | check the server address |
 | the server doesn't answer | the server isn't running, or its UDP port is closed in the VPS firewall |
 | the server refused the key | the key on the Switch doesn't match the server's |
-| PC not on the server | streaming isn't on in Internet mode on the PC, the PC uses another server or key, or the PC ID is wrong |
+| PC not on the server | streaming isn't on on the PC (in Auto or Internet mode), the PC uses another server or key, or the PC ID is wrong |
 | waiting for the PC | the server found the PC but no connection could be made: turn relaying on (`--relay`) |
 
 The server's log shows which PCs are registered and when relaying kicks in.

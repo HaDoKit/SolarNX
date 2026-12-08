@@ -30,6 +30,11 @@ public sealed class AppOrchestrator : IDisposable
     private readonly ShadPs4Launcher _shadLauncher = new();
     private readonly VirtualGamepadHub _gamepads = new();
     private readonly TouchInjector _touch = new();
+    private readonly KeyboardInjector _keyboard = new();
+    private readonly SwitchLog _switchLog = new();
+    private KeyboardMonitor? _keyboardMonitor;
+    private bool _keyboardOpen;
+    private readonly object _keyboardLock = new();
 
     private VideoEncoder? _videoEncoder;
     private AudioCaptureSender? _audioEncoder;
@@ -77,6 +82,7 @@ public sealed class AppOrchestrator : IDisposable
     private DateTime _lastVideoLinkLogUtc = DateTime.MinValue;
     private uint _loggedRecoveredPackets;
     private uint _loggedLostFrames;
+    private uint _loggedConcealedFrames; // audio, logged on the same cadence
 
     // The Switch's screen height (720 handheld / 1080 docked) the stream size follows with
     // Config.AutoResolution. A change must hold for DisplayChangeSettle before the encoder restarts:
@@ -120,6 +126,26 @@ public sealed class AppOrchestrator : IDisposable
     private readonly object _adaptiveRestartLock = new();
     private string? _pendingAdaptiveRestart;
     private DateTime _lastVideoRestartUtc = DateTime.MinValue;
+    // A drop deeper than this share of the running bitrate doesn't wait out AdaptiveRestartGap; a
+    // change smaller than the other one isn't worth an encoder restart at all (the controller keeps
+    // its value, so small steps add up until they are) - unless it lands on the ceiling or a floor.
+    private const double UrgentAdaptiveDrop = 0.25;
+    private const double MinAdaptiveRestartChange = 0.08;
+
+    // Adaptive bitrate over the internet starts low: starting at the ceiling filled a mobile link's
+    // buffers and lagged until the controller had stepped down. Wi-Fi sessions start at the ceiling
+    // as before, so neither path inherits the other's bitrate.
+    private const int InternetStartKbps = 4000;
+    private bool _sessionOverInternet; // under _pipelineGate
+    private int _lastInternetKbps;     // under _pipelineGate; 0 = no Internet session yet
+
+    // Settings changes are merged the same way (see ApplyVideoSettingsNow): stepping through values
+    // in the debug menu must not restart the encoder once per step. Counted from the latest change;
+    // seen live, presses while scrolling through bitrates came 1.3-1.5s apart.
+    private static readonly TimeSpan SettingsApplyMerge = TimeSpan.FromSeconds(2);
+    private int _settingsApplyGeneration; // under _settingsApplyLock
+    private readonly object _settingsApplyLock = new();
+    private string? _pendingSettingsApply;
 
     // Rapid client reconnects fire SessionStarted (and SessionStopped) repeatedly - confirmed
     // live: a client that connects/disconnects several times in under a second caused 5 Steam
@@ -141,12 +167,12 @@ public sealed class AppOrchestrator : IDisposable
         // LastContactUtc), so the pusher must exist first. Its own "current session" lambda only
         // reads _session when it pushes, so the not-yet-assigned _session is fine there.
         _adaptiveBitrate = new AdaptiveBitrateController(config, ApplyAdaptiveBitrate);
-        _libraryPusher = new LibraryPusher(config, _library, AdoptSwitchButtonLayout, () => _session as InternetSession, Compatibility);
+        _libraryPusher = new LibraryPusher(config, _library, AdoptSwitchButtonLayout, () => InternetSessionOf(_session), () => EffectiveMode, Compatibility);
         _session = CreateSession();
         _gamepads.RumbleChanged += OnGameRumble;
         Native.QosMarking.Enabled = config.TrafficPriority;
-        _switchConsole = new SwitchConsole(config);
-        _switchUpdater = new Update.SwitchUpdater(config, _switchConsole);
+        _switchConsole = new SwitchConsole(config, () => EffectiveMode);
+        _switchUpdater = new Update.SwitchUpdater(config, _switchConsole, () => EffectiveMode);
         Updates = new Update.UpdateChecker(config, Compatibility);
         Updates.Start();
 
@@ -164,6 +190,112 @@ public sealed class AppOrchestrator : IDisposable
         };
         _switchUpdateTimer.Tick += OnSwitchUpdateTimerTick;
         _switchUpdateTimer.Start();
+
+        // LAN discovery runs for the whole process, not only while armed: in Wi-Fi mode the PC needs
+        // the Switch's address before Start can be pressed. The id is generated here so an Announce
+        // always carries one, even before Internet mode was ever used.
+        if (string.IsNullOrWhiteSpace(config.HostId))
+        {
+            config.HostId = InternetSession.NewId();
+            config.Save();
+        }
+        _discovery = new LanDiscovery(config, () => IsArmed);
+        _discovery.ProbeReceived += OnSwitchProbe;
+        _discovery.ClaimReceived += OnSwitchClaim;
+        _discovery.Start();
+    }
+
+    private readonly LanDiscovery _discovery;
+    // ClientIp and ClientDeviceId change together, from the discovery thread and the home screen.
+    private readonly object _clientIpLock = new();
+    private readonly HashSet<string> _ignoredSwitches = new(); // under _clientIpLock
+
+    /// <summary>Fired on the thread pool when LAN discovery filled in or updated
+    /// <see cref="Config.ClientIp"/>, so the home screen can show it.</summary>
+    public event Action? ClientIpChanged;
+
+    /// <summary>An address typed on the home screen. The device binding is dropped with it - the next
+    /// probe coming from that address binds it again.</summary>
+    public void SetClientIp(string ip)
+    {
+        lock (_clientIpLock)
+        {
+            if (ip == _config.ClientIp) return;
+            _config.ClientIp = ip;
+            _config.ClientDeviceId = "";
+            _config.Save();
+        }
+    }
+
+    // Auto mode: a paired Hello coming from the address typed by hand is that Switch.
+    private void BindByAddress(System.Net.IPAddress address, string deviceId)
+    {
+        lock (_clientIpLock)
+        {
+            if (!string.IsNullOrEmpty(_config.ClientDeviceId)
+                || !System.Net.IPAddress.TryParse(_config.ClientIp, out var typed) || !typed.Equals(address))
+                return;
+            _config.ClientDeviceId = deviceId;
+            _config.Save();
+        }
+    }
+
+    // A probe only keeps an existing choice current - it never picks a Switch: that is the Claim.
+    private void OnSwitchProbe(System.Net.IPAddress address, string deviceId)
+    {
+        var ip = address.ToString();
+        lock (_clientIpLock)
+        {
+            if (_config.ClientDeviceId == deviceId && _config.ClientIp != ip)
+            {
+                // The bound Switch got a new address (DHCP).
+                Logger.Log("AppOrchestrator", $"the Switch moved on the LAN: {_config.ClientIp} -> {ip}");
+                _config.ClientIp = ip;
+                _config.Save();
+            }
+            else
+            {
+                // An address typed by hand gets bound to whichever Switch turns out to be there.
+                if (string.IsNullOrEmpty(_config.ClientDeviceId) && _config.ClientIp == ip)
+                {
+                    _config.ClientDeviceId = deviceId;
+                    _config.Save();
+                }
+                return; // the address didn't change
+            }
+        }
+        ClientIpChanged?.Invoke();
+    }
+
+    // The user picked this PC on a Switch: stream to that one from now on - unless it would pull a
+    // running Wi-Fi session away from the Switch it is bound to.
+    private void OnSwitchClaim(System.Net.IPAddress address, string deviceId)
+    {
+        var ip = address.ToString();
+        bool moved;
+        lock (_clientIpLock)
+        {
+            if (IsConnected && EffectiveMode == ConnectionMode.Wifi
+                && !string.IsNullOrEmpty(_config.ClientDeviceId) && _config.ClientDeviceId != deviceId)
+            {
+                if (_ignoredSwitches.Add(deviceId))
+                    Logger.Log("AppOrchestrator", $"claim from another Switch {deviceId[..8]} ignored - a session is running");
+                return;
+            }
+            if (_config.ClientIp == ip && _config.ClientDeviceId == deviceId) return;
+            moved = _config.ClientIp != ip;
+            _config.ClientIp = ip;
+            _config.ClientDeviceId = deviceId;
+            _config.Save();
+            Logger.Log("AppOrchestrator", $"Switch {deviceId[..8]} picked this PC - streaming to {ip}");
+        }
+        // A HID connection to the previous address may be held open before any session (that Switch
+        // in its menu) - and the library channel, now talking to the new one, would keep vouching
+        // for it. Drop it so the session controller redials; it stays armed. Needs no pipeline gate:
+        // in Wi-Fi mode this only closes the socket, and the read loop does the rest on its own.
+        var wifi = _session as SessionController ?? (_session as AutoSession)?.Wifi;
+        if (moved && !IsConnected) wifi?.ForceDisconnect();
+        ClientIpChanged?.Invoke();
     }
 
     /// <summary>Newer releases on GitHub - the home screen and the settings show them.</summary>
@@ -205,11 +337,11 @@ public sealed class AppOrchestrator : IDisposable
             try
             {
                 await Task.Delay(AdaptiveRestartMerge);
-                while (true)
+                // Polled: a deeper drop can arrive while this one is still waiting.
+                while (DateTime.UtcNow < _lastVideoRestartUtc + AdaptiveRestartGap
+                    && !(_videoEncoder?.ActiveBitrateKbps is { } running && _adaptiveBitrate.CurrentKbps < running * (1 - UrgentAdaptiveDrop)))
                 {
-                    var wait = _lastVideoRestartUtc + AdaptiveRestartGap - DateTime.UtcNow;
-                    if (wait <= TimeSpan.Zero) break;
-                    await Task.Delay(wait);
+                    await Task.Delay(500);
                 }
                 if (!await TryEnterPipelineGateAsync()) return;
                 try
@@ -220,7 +352,15 @@ public sealed class AppOrchestrator : IDisposable
                         reasons = _pendingAdaptiveRestart;
                         _pendingAdaptiveRestart = null;
                     }
-                    if (reasons is not null && _pipelineActive) RestartVideoEncoder(reasons);
+                    if (reasons is null || !_pipelineActive) return;
+                    var target = _adaptiveBitrate.CurrentKbps;
+                    if (_videoEncoder?.ActiveBitrateKbps is { } active && Math.Abs(target - active) < active * MinAdaptiveRestartChange
+                        && (target == active || !_adaptiveBitrate.IsLimit(target)))
+                    {
+                        Logger.Log("AppOrchestrator", $"adaptive bitrate {target} kbps is within {MinAdaptiveRestartChange:P0} of the running {active} - no restart");
+                        return;
+                    }
+                    RestartVideoEncoder(reasons);
                 }
                 finally
                 {
@@ -344,13 +484,37 @@ public sealed class AppOrchestrator : IDisposable
     }
 
     // The Switch said Hello: from now on it takes control messages - tell it the current options.
+    private int _keyframeRequests;
+    private DateTime _lastKeyframeRequestLogUtc = DateTime.MinValue;
+
     private void OnControlReceived(ControlWire.ClientMessage type, byte[] payload)
     {
         switch (type)
         {
+            case ControlWire.ClientMessage.Log:
+                var internet = _session switch
+                {
+                    AutoSession auto when auto.ActiveMode == ConnectionMode.Internet => auto.Internet,
+                    InternetSession direct => direct,
+                    _ => null,
+                };
+                var device = internet?.PeerDeviceId ?? _config.ClientDeviceId;
+                _switchLog.Write(payload, string.IsNullOrEmpty(device) ? "unknown" : device[..Math.Min(8, device.Length)]);
+                break;
+            case ControlWire.ClientMessage.KeyframeRequest:
+                // A hook only: the running ffmpeg can't be told to emit an IDR (the next periodic one comes).
+                _keyframeRequests++;
+                if (DateTime.UtcNow - _lastKeyframeRequestLogUtc >= VideoLinkLogInterval)
+                {
+                    _lastKeyframeRequestLogUtc = DateTime.UtcNow;
+                    Logger.Log("VideoLink", $"the Switch is waiting for a keyframe ({_keyframeRequests} request(s) since the last line)");
+                    _keyframeRequests = 0;
+                }
+                break;
             case ControlWire.ClientMessage.Hello:
                 SendOptions();
                 SendDebugInfo();
+                StartKeyboardMonitor();
                 break;
             case ControlWire.ClientMessage.Ping when _config.DebugMode && payload.Length >= 8:
                 _session.SendControl(ControlWire.HostMessage.Pong, payload.AsSpan(0, 8));
@@ -358,7 +522,61 @@ public sealed class AppOrchestrator : IDisposable
             case ControlWire.ClientMessage.SetSetting when _config.DebugMode && payload.Length >= 8:
                 ApplyRemoteSetting((ControlWire.DebugSetting)payload[0], System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(4)));
                 break;
+            case ControlWire.ClientMessage.KeyboardKey when _config.KeyboardEnabled && payload.Length >= 4:
+                _keyboard.UnicodeInput = _config.KeyboardUnicodeInput;
+                _keyboard.SendKey((ControlWire.KeyboardKeyKind)payload[0], System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(payload.AsSpan(2)));
+                break;
+            case ControlWire.ClientMessage.KeyboardToggle when _config.KeyboardEnabled:
+                ToggleKeyboardOpen();
+                break;
+            case ControlWire.ClientMessage.KeyboardClose when _config.KeyboardEnabled:
+                _keyboardMonitor?.SuppressUntilFieldChanges();
+                SetKeyboardOpen(false, manual: false);
+                break;
         }
+    }
+
+    private void StartKeyboardMonitor()
+    {
+        StopKeyboardMonitor();
+        lock (_keyboardLock) _keyboardOpen = false;
+        if (!_config.KeyboardEnabled || !_config.KeyboardAutoShow) return;
+        var peer = _session.SessionPeer;
+        if (peer is null || !ProtocolVersion.Supports(peer.Protocol, ProtocolVersion.Keyboard)) return;
+        _keyboardMonitor = new KeyboardMonitor(() => _videoEncoder?.CaptureWindow ?? IntPtr.Zero);
+        _keyboardMonitor.Shown += () => SetKeyboardOpen(true, manual: false);
+        _keyboardMonitor.Hidden += () => SetKeyboardOpen(false, manual: false);
+        _keyboardMonitor.Start();
+    }
+
+    private void StopKeyboardMonitor()
+    {
+        var m = _keyboardMonitor;
+        _keyboardMonitor = null;
+        try { m?.Dispose(); }
+        catch (Exception ex) { Logger.Log("AppOrchestrator", $"keyboard monitor stop failed: {ex.Message}"); }
+    }
+
+    private void SetKeyboardOpen(bool open, bool manual)
+    {
+        lock (_keyboardLock) SetKeyboardOpenLocked(open, manual);
+    }
+
+    private void ToggleKeyboardOpen()
+    {
+        lock (_keyboardLock) SetKeyboardOpenLocked(!_keyboardOpen, manual: true);
+    }
+
+    // Caller holds _keyboardLock.
+    private void SetKeyboardOpenLocked(bool open, bool manual)
+    {
+        if (open == _keyboardOpen) return;
+        _keyboardOpen = open;
+        var peer = _session.SessionPeer;
+        if (peer is null || !ProtocolVersion.Supports(peer.Protocol, ProtocolVersion.Keyboard)) return;
+        if (open) _session.SendControl(ControlWire.HostMessage.KeyboardShow, [(byte)(manual ? 1 : 0), 0, 0, 0]);
+        else _session.SendControl(ControlWire.HostMessage.KeyboardHide, ReadOnlySpan<byte>.Empty);
+        Logger.Log("Keyboard", open ? $"overlay shown ({(manual ? "manual" : "auto")})" : "overlay hidden");
     }
 
     private void SendOptions()
@@ -441,7 +659,12 @@ public sealed class AppOrchestrator : IDisposable
                 _config.TrafficPriority = value != 0;
                 Native.QosMarking.Enabled = _config.TrafficPriority;
                 SendOptions();
-                break;
+                // Doesn't affect encoding - no reason to freeze the picture for it.
+                _config.Save();
+                Logger.Log("AppOrchestrator", $"debug menu on the Switch: {setting} = {value}");
+                SettingsChangedRemotely?.Invoke();
+                SendDebugInfo();
+                return;
             default:
                 Logger.Log("AppOrchestrator", $"debug menu: ignored setting {setting} = {value}");
                 return;
@@ -449,32 +672,67 @@ public sealed class AppOrchestrator : IDisposable
         _config.Save();
         Logger.Log("AppOrchestrator", $"debug menu on the Switch: {setting} = {value}");
         SettingsChangedRemotely?.Invoke();
+        if (setting == ControlWire.DebugSetting.AdaptiveBitrate && _config.AdaptiveBitrate)
+        {
+            // Turning adaptive on starts from what the encoder is already running at, so there is
+            // nothing to restart. Turning it off falls through: the encoder must go back to the
+            // configured bitrate.
+            if (_pipelineActive) _adaptiveBitrate.Reconfigure(_config.BitrateKbps, _videoEncoder?.ActiveBitrateKbps);
+            SendDebugInfo();
+            return;
+        }
         ApplyVideoSettingsNow($"debug menu: {setting}"); // answers with a fresh DebugInfo either way
     }
 
     /// <summary>Restarts the running encoder with the current settings (the debug menu, or a debug
     /// setting in the PC settings) - otherwise video settings apply at the next session. The picture
-    /// freezes for about a second.</summary>
+    /// freezes for about a second. Changes less than <see cref="SettingsApplyMerge"/> apart give one
+    /// restart; with adaptive bitrate on, the restart keeps the current adaptive bitrate (capped by
+    /// the new ceiling) instead of jumping to the ceiling, which flooded a degraded link in the
+    /// 2026-12 session.</summary>
     public void ApplyVideoSettingsNow(string reason)
     {
+        SendDebugInfo(); // the menu shows the new value at once, not after the merge delay
+        int generation;
+        lock (_settingsApplyLock)
+        {
+            _pendingSettingsApply = _pendingSettingsApply is null ? reason : $"{_pendingSettingsApply}; {reason}";
+            generation = ++_settingsApplyGeneration;
+        }
         _ = Task.Run(async () =>
         {
-            if (!await TryEnterPipelineGateAsync()) return;
             try
             {
-                if (_pipelineActive)
+                await Task.Delay(SettingsApplyMerge);
+                if (!await TryEnterPipelineGateAsync()) return;
+                try
                 {
-                    RestartVideoEncoder(reason, _config.BitrateKbps); // sends a DebugInfo itself
-                    _adaptiveBitrate.Start(_config.BitrateKbps);
+                    string? reasons;
+                    lock (_settingsApplyLock)
+                    {
+                        if (generation != _settingsApplyGeneration) return; // a later change applies them all
+                        reasons = _pendingSettingsApply;
+                        _pendingSettingsApply = null;
+                    }
+                    if (reasons is null) return;
+                    if (_pipelineActive)
+                    {
+                        var kbps = _config.AdaptiveBitrate ? _adaptiveBitrate.Reconfigure(_config.BitrateKbps) : _config.BitrateKbps;
+                        RestartVideoEncoder(reasons, kbps); // sends a DebugInfo itself
+                    }
+                    else
+                    {
+                        SendDebugInfo(); // not streaming: the menu still gets the new value
+                    }
                 }
-                else
+                finally
                 {
-                    SendDebugInfo(); // not streaming: the menu still gets the new value
+                    _pipelineGate.Release();
                 }
             }
-            finally
+            catch (Exception ex)
             {
-                _pipelineGate.Release();
+                Logger.Log("AppOrchestrator", $"applying video settings failed: {ex}");
             }
         });
     }
@@ -583,8 +841,13 @@ public sealed class AppOrchestrator : IDisposable
         if (IsArmed) return;
         IsArmed = true;
         // The connection mode may have changed in the settings since the last time.
-        var wantInternet = _config.ConnectionMode == ConnectionMode.Internet;
-        if (wantInternet != _session is InternetSession)
+        var sameMode = _config.ConnectionMode switch
+        {
+            ConnectionMode.Auto => _session is AutoSession,
+            ConnectionMode.Internet => _session is InternetSession,
+            _ => _session is SessionController,
+        };
+        if (!sameMode)
         {
             _session.DisposeAsync().AsTask().GetAwaiter().GetResult();
             _session = CreateSession();
@@ -636,19 +899,38 @@ public sealed class AppOrchestrator : IDisposable
         });
     }
 
-    /// <summary>The running Internet-mode session (null in Wi-Fi mode or while not armed) - the
-    /// settings' pairing window works on it.</summary>
-    public InternetSession? Internet => IsArmed ? _session as InternetSession : null;
+    /// <summary>The running Internet session, Auto's included (null in Wi-Fi mode or while not
+    /// armed) - the settings' pairing window works on it.</summary>
+    public InternetSession? Internet => IsArmed ? InternetSessionOf(_session) : null;
+
+    private static InternetSession? InternetSessionOf(ISessionController? session) =>
+        session as InternetSession ?? (session as AutoSession)?.Internet;
+
+    /// <summary>Where the stream and the library go right now: never <see cref="ConnectionMode.Auto"/>.
+    /// While armed the running controller decides, so a mode changed in the settings meanwhile (it
+    /// applies at the next Start) doesn't reroute it.</summary>
+    public ConnectionMode EffectiveMode => _session switch
+    {
+        AutoSession auto when IsArmed || _config.ConnectionMode == ConnectionMode.Auto => auto.ActiveMode,
+        InternetSession when IsArmed => ConnectionMode.Internet,
+        SessionController when IsArmed => ConnectionMode.Wifi,
+        _ => _config.ConnectionMode == ConnectionMode.Internet ? ConnectionMode.Internet : ConnectionMode.Wifi,
+    };
 
     private ISessionController CreateSession()
     {
-        ISessionController session = _config.ConnectionMode == ConnectionMode.Internet
-            ? new InternetSession(_config, Compatibility)
-            : new SessionController(_config, Compatibility, ClientAliveViaLibrary);
+        ISessionController session = _config.ConnectionMode switch
+        {
+            ConnectionMode.Auto => new AutoSession(_config, Compatibility, ClientAliveViaLibrary, BindByAddress),
+            ConnectionMode.Internet => new InternetSession(_config, Compatibility),
+            _ => new SessionController(_config, Compatibility, ClientAliveViaLibrary),
+        };
         session.SessionStarted += OnSessionStarted;
         session.SessionStopped += OnSessionStopped;
         session.PacketReceived += OnPacketReceived;
         session.ControlReceived += OnControlReceived;
+        var internet = session as InternetSession ?? (session as AutoSession)?.Internet;
+        if (internet is not null) internet.AppClosed += OnSwitchAppClosed;
         return session;
     }
 
@@ -721,6 +1003,7 @@ public sealed class AppOrchestrator : IDisposable
 
     private async void OnSessionStarted(HidPacket firstPacket)
     {
+        _switchLog.NewSession();
         _switchDisplayHeight = _reportedDisplayHeight = firstPacket.DisplayHeight;
         _displayReportedUtc = DateTime.UtcNow;
         Logger.Log("AppOrchestrator", "OnSessionStarted: entered, waiting for pipeline gate");
@@ -930,11 +1213,18 @@ public sealed class AppOrchestrator : IDisposable
             }
 
             lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
-            _videoEncoder = new VideoEncoder(_config);
+            _videoEncoder = new VideoEncoder(_config, () => EffectiveMode);
             WatchEncoder(_videoEncoder);
-            _videoEncoder.Start(captureWindow: startWindow, streamSize: CurrentStreamSize());
+            _sessionOverInternet = EffectiveMode == ConnectionMode.Internet;
+            var startKbps = _config.BitrateKbps;
+            if (_sessionOverInternet && _config.AdaptiveBitrate)
+            {
+                startKbps = Math.Min(startKbps, InternetStartKbps);
+                if (_lastInternetKbps > 0) startKbps = Math.Min(startKbps, _lastInternetKbps);
+            }
+            _videoEncoder.Start(bitrateKbpsOverride: startKbps, captureWindow: startWindow, streamSize: CurrentStreamSize());
             _lastVideoRestartUtc = DateTime.UtcNow;
-            _adaptiveBitrate.Start(_config.BitrateKbps);
+            _adaptiveBitrate.Start(startKbps);
             SendDebugInfo();
 
             // Session summary - one line with everything needed to reproduce a report ("what was
@@ -945,7 +1235,7 @@ public sealed class AppOrchestrator : IDisposable
             Logger.Log("AppOrchestrator",
                 $"session start: target={target}, entry={summaryEntry}, encoder={_videoEncoder.ActiveEncoder?.ToString() ?? "-"}, " +
                 $"codec={_videoEncoder.ActiveCodec?.ToString() ?? "-"}, size={summarySize.Width}x{summarySize.Height}, " +
-                $"fps={_config.Fps}, bitrate={_config.BitrateKbps}");
+                $"fps={_config.Fps}, bitrate={startKbps}");
 
             // Captures whatever is currently playing on the first user's real default audio
             // device directly via WASAPI loopback - see AudioCaptureSender.
@@ -999,7 +1289,7 @@ public sealed class AppOrchestrator : IDisposable
         try
         {
             _audioEncoder?.Stop();
-            _audioEncoder = new AudioCaptureSender(_config);
+            _audioEncoder = new AudioCaptureSender(_config, () => EffectiveMode);
             _audioEncoder.Start();
         }
         catch (Exception ex)
@@ -1031,7 +1321,7 @@ public sealed class AppOrchestrator : IDisposable
             var carryOverBitrate = bitrateKbpsOverride ?? (adaptiveKbps > 0 ? adaptiveKbps : _videoEncoder?.ActiveBitrateKbps);
             var carryOverWindow = captureWindowOverride ?? _videoEncoder?.CaptureWindow ?? IntPtr.Zero;
             _videoEncoder?.Stop();
-            _videoEncoder = new VideoEncoder(_config);
+            _videoEncoder = new VideoEncoder(_config, () => EffectiveMode);
             WatchEncoder(_videoEncoder);
             _videoEncoder.Start(bitrateKbpsOverride: carryOverBitrate, captureWindow: carryOverWindow, streamSize: CurrentStreamSize());
             _lastVideoRestartUtc = DateTime.UtcNow;
@@ -1515,6 +1805,11 @@ public sealed class AppOrchestrator : IDisposable
         // first means the "finger" can't stay stuck on Windows while the slower teardown runs.
         _touch.Release();
 
+        // Stop the keyboard overlay's poll before the session teardown - it must not send a
+        // KeyboardShow once the session is going away. Idempotent; safe if it was never started.
+        StopKeyboardMonitor();
+        lock (_keyboardLock) _keyboardOpen = false;
+
         var teardown = Task.Run(async () =>
         {
             try
@@ -1532,6 +1827,8 @@ public sealed class AppOrchestrator : IDisposable
                     _shadWatcher = null;
 
                     _adaptiveBitrate.Stop();
+                    if (_sessionOverInternet && _config.AdaptiveBitrate) _lastInternetKbps = _adaptiveBitrate.LastHealthyKbps;
+                    _sessionOverInternet = false;
                     lock (_adaptiveRestartLock) _pendingAdaptiveRestart = null;
                     _videoEncoder?.Stop();
                     _audioEncoder?.Stop();
@@ -1604,6 +1901,24 @@ public sealed class AppOrchestrator : IDisposable
             }
         });
         lock (_stopTeardownLock) _lastStopTeardown = teardown;
+    }
+
+    // The Switch app was closed, not just cut off: no point waiting for it to come back.
+    private async void OnSwitchAppClosed()
+    {
+        try
+        {
+            Task? stop;
+            lock (_stopTeardownLock) stop = _lastStopTeardown;
+            if (stop is not null) await stop; // it may be the one keeping the game right now
+            if (!await TryEnterPipelineGateAsync()) return;
+            try { CloseKeptGame("the Switch app was closed"); }
+            finally { _pipelineGate.Release(); }
+        }
+        catch (Exception ex)
+        {
+            Logger.Log("AppOrchestrator", $"closing the kept game failed: {ex}");
+        }
     }
 
     // Caller holds _pipelineGate.
@@ -1684,8 +1999,13 @@ public sealed class AppOrchestrator : IDisposable
         var lost = packet.VideoLostFrameCount >= _loggedLostFrames ? packet.VideoLostFrameCount - _loggedLostFrames : 0;
         _loggedRecoveredPackets = packet.VideoRecoveredPacketCount;
         _loggedLostFrames = packet.VideoLostFrameCount;
-        if (firstPacket || (recovered == 0 && lost == 0)) return;
-        Logger.Log("VideoLink", $"Switch, last {VideoLinkLogInterval.TotalSeconds:0}s: {recovered} datagrams rebuilt from parity, {lost} frames lost (held until a keyframe)");
+        var concealed = packet.AudioConcealedFrameCount >= _loggedConcealedFrames ? packet.AudioConcealedFrameCount - _loggedConcealedFrames : 0;
+        _loggedConcealedFrames = packet.AudioConcealedFrameCount;
+        if (firstPacket) return;
+        if (recovered != 0 || lost != 0)
+            Logger.Log("VideoLink", $"Switch, last {VideoLinkLogInterval.TotalSeconds:0}s: {recovered} datagrams rebuilt from parity, {lost} frames lost");
+        if (concealed > 0)
+            Logger.Log("AudioLink", $"Switch, last {VideoLinkLogInterval.TotalSeconds:0}s: {concealed} audio frames concealed (lost)");
     }
 
     private void OnPacketReceived(HidPacket packet)
@@ -1755,6 +2075,12 @@ public sealed class AppOrchestrator : IDisposable
         // are tearing everything down.
         _shuttingDown = true;
         IsArmed = false;
+        _discovery.Dispose();
+
+        // Stop the keyboard overlay's poll before the session goes away (OnSessionStopped below
+        // calls this again - it is idempotent).
+        StopKeyboardMonitor();
+        lock (_keyboardLock) _keyboardOpen = false;
 
         // Stop the timers first so no new ticks pile up on the gate while we wait. A callback that
         // is already running is handled by its own ObjectDisposedException guard.

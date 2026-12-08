@@ -33,6 +33,9 @@
     <sys:String x:Key="Home.StatusStreaming">Status: client connected, streaming</sys:String>
     <sys:String x:Key="Home.StatusStreamingTarget">Status: client connected, streaming — {0}</sys:String>
     <sys:String x:Key="Home.StatusWaitingInternet">Status: waiting for the Switch over the internet (UDP {0})…</sys:String>
+    <sys:String x:Key="Home.StatusWaitingAuto">Status: waiting for the Switch (Wi-Fi or internet)…</sys:String>
+    <sys:String x:Key="Home.PathWifi">Wi-Fi</sys:String>
+    <sys:String x:Key="Home.PathInternet">Internet</sys:String>
     <sys:String x:Key="Home.StatusWaiting">Status: waiting for the client to connect…</sys:String>
     <sys:String x:Key="Home.UpdateAvailable">SolarNX {0} is available.</sys:String>
     <sys:String x:Key="Home.UpdateOpen">Open the release page</sys:String>
@@ -60,7 +63,7 @@
     <sys:String x:Key="Home.CompatUpdateSwitch">The Switch has SolarNX {0}, which is incompatible with this version. Streaming won't start: update the app on the Switch.</sys:String>
     <sys:String x:Key="Home.CompatUpdatePc">The Switch has SolarNX {0}, which is incompatible with this version. Streaming won't start: update SolarNX on the PC.</sys:String>
     <sys:String x:Key="Home.ShowScreen">Show screen</sys:String>
-    <sys:String x:Key="Home.EnterIpFirst">Enter the client IP first.</sys:String>
+    <sys:String x:Key="Home.EnterIpFirst">Open SolarNX on the Switch on the same network and it will be found automatically, or type its IP.</sys:String>
 
     <sys:String x:Key="Settings.Title">Settings</sys:String>
     <sys:String x:Key="Settings.Language">Language</sys:String>
@@ -68,19 +71,20 @@
     <sys:String x:Key="Settings.LanguageAuto">Same as Windows</sys:String>
     <sys:String x:Key="Settings.Connection">Connection</sys:String>
     <sys:String x:Key="Settings.Mode">Mode</sys:String>
+    <sys:String x:Key="Settings.ModeAuto">Auto (recommended)</sys:String>
     <sys:String x:Key="Settings.ModeWifi">Wi-Fi (local network)</sys:String>
     <sys:String x:Key="Settings.ModeInternet">Internet (experimental)</sys:String>
     <sys:String x:Key="Settings.PairedSwitches">Paired Switches</sys:String>
     <sys:String x:Key="Settings.PairButton">Pair Switch…</sys:String>
     <sys:String x:Key="Settings.ForgetAll">Forget all</sys:String>
-    <sys:String x:Key="Settings.InternetHint">Experimental mode. Without a server: forward UDP port 19010 on your router to this PC, and on the Switch (X in the main menu) choose Internet and enter the PC's public address. With a rendezvous server no port forwarding is needed: enter the server and this PC's ID on the Switch. Then pair the Switch once. The traffic is encrypted. The mode applies the next time streaming is turned on.</sys:String>
+    <sys:String x:Key="Settings.InternetHint">Experimental mode. The easiest way is with a rendezvous server: enter the server and key here, turn streaming on, then on the Switch (X in the main menu) choose Internet and pair it once while on the same network as the PC. The Switch finds the PC by itself and receives the server, key and ID — nothing to type. Without a server: forward UDP port 19010 on your router to this PC and enter the PC's public address on the Switch. The traffic is encrypted. The mode applies the next time streaming is turned on.</sys:String>
     <sys:String x:Key="Settings.HostId">This PC's ID</sys:String>
     <sys:String x:Key="Settings.Server">Rendezvous server</sys:String>
     <sys:String x:Key="Settings.ServerKey">Server key</sys:String>
     <sys:String x:Key="Settings.ServerHint">Optional. Your SolarNX Rendezvous server's address (address or address:port, port 19020 by default) and its access key, if it has one. See the "Server for playing over the internet" docs.</sys:String>
     <sys:String x:Key="Settings.ForgetConfirm">Forget all paired Switches? They'll have to pair again.</sys:String>
     <sys:String x:Key="Settings.NoPaired">None — pair a Switch to connect over the internet.</sys:String>
-    <sys:String x:Key="Settings.PairingNeedsStreaming">Turn streaming on in Internet mode first — pairing goes through its connection.</sys:String>
+    <sys:String x:Key="Settings.PairingNeedsStreaming">Turn streaming on in Auto or Internet mode first — pairing goes through its connection.</sys:String>
     <sys:String x:Key="Settings.Video">Video</sys:String>
     <sys:String x:Key="Settings.Resolution">Resolution</sys:String>
     <sys:String x:Key="Settings.ResolutionAuto">Auto: 720p handheld, 1080p docked</sys:String>

@@ -84,14 +84,23 @@ public sealed class AdaptiveBitrateController : IDisposable
     private const double MaxDownStep = 0.25;
 
     // A pure stall signal (audio PLC or a video reconnect) with loss still under target: step down
-    // modestly, since these can be a one-off jitter burst - the EWMA already filtered the single
-    // spikes, so what reaches here is sustained.
-    private const double DefaultStallDownStep = 0.10;
+    // moderately, since these can be a one-off jitter burst - the EWMA already filtered the single
+    // spikes, so what reaches here is sustained. 15% rather than 10%: fewer, larger steps mean
+    // fewer ffmpeg restarts, and each restart is a ~1s freeze.
+    private const double DefaultStallDownStep = 0.15;
 
-    // Up is slower than down (Vivace/PCC-style asymmetry): 5% per raise. The task allows 5-10%; the
-    // lower end was chosen because a raise is the step that can re-trigger the congestion that
-    // caused the last drop, and the old v1 used 10%.
-    private const double RaiseFactor = 1.05;
+    // Audio loss alone (video clean, no reconnects) is not fixed by starving video - seen live
+    // 2026-12: plc ratcheted 9000->1500 kbps with 0% video loss. A PLC-only decision never goes
+    // below this share of the configured bitrate.
+    private const double PlcOnlyFloorFraction = 0.5;
+
+    // Up is still gentler than down (Vivace/PCC-style asymmetry): 15% per raise. Every change is an
+    // encoder restart, and 5% steps took ~40 restarts to climb from 1500 back to 10000.
+    private const double RaiseFactor = 1.15;
+
+    // Minimum time since the last change before raising - longer than MinChangeInterval, because a
+    // raise is the step that can re-trigger the congestion that caused the last drop.
+    private static readonly TimeSpan MinRaiseInterval = TimeSpan.FromSeconds(20);
 
     // "Clean enough to raise": loss must be well under target (20% of it, i.e. 0.1% of frames), not
     // merely under it. Together with GoodWindowsBeforeRaise this is the anti-flap hysteresis.
@@ -100,7 +109,7 @@ public sealed class AdaptiveBitrateController : IDisposable
     // Consecutive clean windows required before cautiously raising bitrate back up - much more
     // conservative than lowering (which reacts to the very next bad window) since raising risks
     // re-triggering the exact congestion that caused the previous drop.
-    private const int GoodWindowsBeforeRaise = 6;
+    private const int GoodWindowsBeforeRaise = 4;
 
     // EWMA thresholds for the two stall signals. A concealed Opus frame is 20ms of PLC audio; ~2 per
     // 5s window sustained is real loss, not ordinary jitter. A video reconnect is expensive enough
@@ -150,6 +159,9 @@ public sealed class AdaptiveBitrateController : IDisposable
     // Anti-chatter after a raise: remember the bitrate before it, and how many windows have gone by
     // since. A bad window inside the rollback window goes back to lastGood.
     private int _lastGoodKbps;
+    // The bitrate of the latest window whose video was fine, pulled down by any later
+    // step down; 0 until there was one. Remembered across sessions, see LastHealthyKbps.
+    private int _healthyKbps;
     private bool _rollbackArmed;
     private int _windowsSinceRaise;
 
@@ -161,6 +173,19 @@ public sealed class AdaptiveBitrateController : IDisposable
     {
         get { lock (_gate) return _currentBitrateKbps; }
     }
+
+    /// <summary>What this session showed the link can carry (its current bitrate if no window was ever
+    /// fine) - the starting point for the next session on the same path.</summary>
+    public int LastHealthyKbps
+    {
+        get { lock (_gate) return _healthyKbps > 0 ? _healthyKbps : _currentBitrateKbps; }
+    }
+
+    private int PlcOnlyFloorKbps => Math.Max(MinBitrateKbps, (int)(_config.BitrateKbps * PlcOnlyFloorFraction));
+
+    /// <summary>The ceiling or one of the floors: the controller stops there, so a last step onto it
+    /// has to reach the encoder however small - nothing would follow to make up the difference.</summary>
+    public bool IsLimit(int kbps) => kbps >= _config.BitrateKbps || kbps == PlcOnlyFloorKbps || kbps == MinBitrateKbps;
 
     public AdaptiveBitrateController(Config config, Action<int> applyBitrate)
     {
@@ -188,11 +213,32 @@ public sealed class AdaptiveBitrateController : IDisposable
             _ewmaInitialized = false;
             _ewmaLossRatio = _ewmaRecoveredRatio = _ewmaPlc = _ewmaReconnects = 0;
             _lastGoodKbps = startingBitrateKbps;
+            _healthyKbps = 0;
             _rollbackArmed = false;
             _windowsSinceRaise = 0;
             _targetFps = Math.Max(1, _config.Fps);
         }
         _timer.Change(EvaluationInterval, EvaluationInterval);
+    }
+
+    /// <summary>Called when settings change mid-session; keeps EWMA/baseline/lastGood/lastChange,
+    /// unlike Start. <paramref name="currentKbps"/>, when given, is the bitrate the encoder is
+    /// actually running at and replaces the controller's own before clamping to the ceiling.
+    /// Returns the resulting bitrate.</summary>
+    public int Reconfigure(int ceilingKbps, int? currentKbps = null)
+    {
+        lock (_gate)
+        {
+            if (currentKbps is { } running) _currentBitrateKbps = running;
+            _currentBitrateKbps = Math.Clamp(_currentBitrateKbps > 0 ? _currentBitrateKbps : ceilingKbps,
+                MinBitrateKbps, Math.Max(MinBitrateKbps, ceilingKbps));
+            if (_lastGoodKbps > _currentBitrateKbps) _lastGoodKbps = _currentBitrateKbps;
+            if (_healthyKbps > _currentBitrateKbps) _healthyKbps = _currentBitrateKbps;
+            _skipWindow = true;
+            _goodWindowStreak = 0;
+            _rollbackArmed = false;
+            return _currentBitrateKbps;
+        }
     }
 
     /// <summary>Call once whenever the capture pipeline stops (AppOrchestrator.OnSessionStopped) -
@@ -308,23 +354,32 @@ public sealed class AdaptiveBitrateController : IDisposable
             // and video reconnects) as the "mu" term and the loss pressure as "lambda". Recovered
             // shards are pre-FEC loss the parity hid, so they are folded into the same pressure.
             var lossPressure = Math.Max(_ewmaLossRatio, _ewmaRecoveredRatio * RecoveredLossWeight);
-            var stall = _ewmaPlc >= EwmaPlcBadThreshold || _ewmaReconnects >= EwmaReconnectBadThreshold;
+            var reconnectStall = _ewmaReconnects >= EwmaReconnectBadThreshold;
+            var plcStall = _ewmaPlc >= EwmaPlcBadThreshold;
+            var stall = plcStall || reconnectStall;
             var bad = lossPressure > TargetLossRatio || stall;
-            var clean = lossPressure < TargetLossRatio * CleanLossFractionOfTarget
-                && _ewmaPlc < EwmaReconnectBadThreshold
-                && _ewmaReconnects < EwmaReconnectBadThreshold;
+            var videoClean = lossPressure < TargetLossRatio * CleanLossFractionOfTarget && !reconnectStall;
+            var clean = videoClean && _ewmaPlc < EwmaPlcBadThreshold;
 
             var sinceLastChange = DateTime.UtcNow - _lastChangeUtc;
 
+            if (lossPressure <= TargetLossRatio && !reconnectStall) _healthyKbps = _currentBitrateKbps;
+
             if (bad)
             {
-                _goodWindowStreak = 0;
+                var excess = lossPressure - TargetLossRatio;
+                var plcOnly = excess <= 0 && !reconnectStall;
+                // Bad only because of audio, with the video link clean: not evidence against the
+                // video bitrate, so it neither breaks the clean streak nor rolls back a raise.
+                var plcOnlyVideoClean = plcOnly && videoClean;
+                if (!plcOnlyVideoClean) _goodWindowStreak = 0;
+                else if (_rollbackArmed) AgeRollbackLocked(); // the video survived another window
 
                 // Anti-chatter: a raise that turns bad within RollbackWindowCount windows goes back
                 // to the last known-good value instead of taking another proportional step down.
                 // Wait for MinChangeInterval without consuming a rollback window, so a raise 5s
                 // before the loss is still rolled back at the 10s mark.
-                if (_rollbackArmed)
+                if (_rollbackArmed && !plcOnlyVideoClean)
                 {
                     if (sinceLastChange < MinChangeInterval) return;
                     if (_windowsSinceRaise < RollbackWindowCount)
@@ -334,6 +389,7 @@ public sealed class AdaptiveBitrateController : IDisposable
                         {
                             Logger.Log("AdaptiveBitrateController",
                                 $"adaptive bitrate: {_currentBitrateKbps} -> {_lastGoodKbps} kbps (reason: rollback after raise, ewma loss {_ewmaLossRatio * 100:0.##}%, plc {_ewmaPlc:0.##}, clean {_goodWindowStreak})");
+                            if (_healthyKbps > _lastGoodKbps) _healthyKbps = _lastGoodKbps;
                             ApplyLocked(_lastGoodKbps);
                         }
                         return;
@@ -341,46 +397,68 @@ public sealed class AdaptiveBitrateController : IDisposable
                     _rollbackArmed = false;
                 }
 
-                if (sinceLastChange < MinChangeInterval) return;
+                var floor = plcOnly ? PlcOnlyFloorKbps : MinBitrateKbps;
 
-                var excess = lossPressure - TargetLossRatio;
+                // A real video-loss drop can leave the bitrate under the PLC-only floor; with PLC
+                // still bad no window is ever "clean", so climb back to the floor from here.
+                if (plcOnlyVideoClean && _currentBitrateKbps < floor)
+                {
+                    _goodWindowStreak++;
+                    TryRaiseLocked(Math.Min(floor, _config.BitrateKbps), sinceLastChange, "plc-only, video clean - raising toward floor, ");
+                    return;
+                }
+
+                if (sinceLastChange < MinChangeInterval) return;
+                if (plcOnly && _currentBitrateKbps <= floor) return;
+
                 var downStep = excess > 0
                     ? Math.Clamp(LossStepGain * excess, MinDownStep, MaxDownStep)
                     : DefaultStallDownStep;
-                var lowered = Math.Max(MinBitrateKbps, (int)Math.Round(_currentBitrateKbps * (1 - downStep)));
+                var lowered = Math.Max(floor, (int)Math.Round(_currentBitrateKbps * (1 - downStep)));
                 if (lowered == _currentBitrateKbps) return; // already at the floor
 
                 Logger.Log("AdaptiveBitrateController",
-                    $"adaptive bitrate: {_currentBitrateKbps} -> {lowered} kbps (reason: ewma loss {_ewmaLossRatio * 100:0.##}%, plc {_ewmaPlc:0.##}, clean {_goodWindowStreak}, recovered {_ewmaRecoveredRatio * 100:0.##}%, reconnects {_ewmaReconnects:0.##})");
+                    $"adaptive bitrate: {_currentBitrateKbps} -> {lowered} kbps (reason: {(plcOnly ? "plc-only, " : "")}ewma loss {_ewmaLossRatio * 100:0.##}%, plc {_ewmaPlc:0.##}, clean {_goodWindowStreak}, recovered {_ewmaRecoveredRatio * 100:0.##}%, reconnects {_ewmaReconnects:0.##})");
+                _rollbackArmed = false; // or a later "rollback" could go back up to lastGood
+                if (_healthyKbps > lowered) _healthyKbps = lowered;
                 ApplyLocked(lowered);
             }
             else
             {
-                if (_rollbackArmed)
-                {
-                    _windowsSinceRaise++;
-                    if (_windowsSinceRaise >= RollbackWindowCount) _rollbackArmed = false;
-                }
+                if (_rollbackArmed) AgeRollbackLocked();
 
                 // Only a genuinely clean window counts towards the raise streak - "not bad" is not
                 // enough when the whole point of the streak is to wait out the congestion.
                 if (!clean) return;
                 _goodWindowStreak++;
-
-                if (_currentBitrateKbps >= _config.BitrateKbps) return; // already at the ceiling
-                if (_goodWindowStreak < GoodWindowsBeforeRaise) return;
-                if (sinceLastChange < MinChangeInterval) return;
-
-                var raised = Math.Min(_config.BitrateKbps, (int)Math.Round(_currentBitrateKbps * RaiseFactor));
-                if (raised == _currentBitrateKbps) return;
-                Logger.Log("AdaptiveBitrateController",
-                    $"adaptive bitrate: {_currentBitrateKbps} -> {raised} kbps (reason: ewma loss {_ewmaLossRatio * 100:0.##}%, plc {_ewmaPlc:0.##}, clean {_goodWindowStreak})");
-                _lastGoodKbps = _currentBitrateKbps;
-                ApplyLocked(raised);
-                _rollbackArmed = true;
-                _windowsSinceRaise = 0;
+                TryRaiseLocked(_config.BitrateKbps, sinceLastChange, "");
             }
         }
+    }
+
+    // Caller holds _gate. One more window without a rollback; the raise is accepted after
+    // RollbackWindowCount of them.
+    private void AgeRollbackLocked()
+    {
+        _windowsSinceRaise++;
+        if (_windowsSinceRaise >= RollbackWindowCount) _rollbackArmed = false;
+    }
+
+    // Caller holds _gate and has already counted the current window into _goodWindowStreak.
+    private void TryRaiseLocked(int ceilingKbps, TimeSpan sinceLastChange, string reasonPrefix)
+    {
+        if (_currentBitrateKbps >= ceilingKbps) return; // already at the ceiling
+        if (_goodWindowStreak < GoodWindowsBeforeRaise) return;
+        if (sinceLastChange < MinRaiseInterval) return;
+
+        var raised = Math.Min(ceilingKbps, (int)Math.Round(_currentBitrateKbps * RaiseFactor));
+        if (raised == _currentBitrateKbps) return;
+        Logger.Log("AdaptiveBitrateController",
+            $"adaptive bitrate: {_currentBitrateKbps} -> {raised} kbps (reason: {reasonPrefix}ewma loss {_ewmaLossRatio * 100:0.##}%, plc {_ewmaPlc:0.##}, clean {_goodWindowStreak})");
+        _lastGoodKbps = _currentBitrateKbps;
+        ApplyLocked(raised);
+        _rollbackArmed = true;
+        _windowsSinceRaise = 0;
     }
 
     private void ApplyLocked(int newBitrateKbps)

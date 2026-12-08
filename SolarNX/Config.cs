@@ -6,6 +6,11 @@ namespace SolarNX;
 public sealed class Config
 {
     public string ClientIp { get; set; } = "";
+
+    /// <summary>Device id (hex) of the Switch <see cref="ClientIp"/> belongs to, learned when the user picks
+    /// this PC on it (or from its probe at that address, Session/LanDiscovery) - so the address can follow it across DHCP changes
+    /// without another Switch on the network taking it over. Empty = not bound yet.</summary>
+    public string ClientDeviceId { get; set; } = "";
     public int VideoPort { get; set; } = 19000;
     public int HidPort { get; set; } = 19001;
     public int AudioPort { get; set; } = 19002;
@@ -105,6 +110,19 @@ public sealed class Config
     /// rumble - needs SolarNX 0.2.5+ on the Switch (protocol 1.1, Session/ControlWire.cs).</summary>
     public bool Rumble { get; set; } = true;
 
+    /// <summary>On-screen keyboard: when a text field on the PC has focus, the Switch shows a keyboard
+    /// overlay and its key presses are injected into the foreground window. Master switch.</summary>
+    public bool KeyboardEnabled { get; set; } = true;
+
+    /// <summary>Keyboard: show the Switch overlay automatically when the foreground window reports a
+    /// text caret or an open IME. Off: only the Switch's manual chord (L+R+Plus) opens it.</summary>
+    public bool KeyboardAutoShow { get; set; } = true;
+
+    /// <summary>Keyboard: inject characters as Unicode (KEYEVENTF_UNICODE - correct characters with any
+    /// Windows layout). Off: inject hardware scan codes via VkKeyScanW, for games that ignore VK_PACKET
+    /// (layout-dependent).</summary>
+    public bool KeyboardUnicodeInput { get; set; } = true;
+
     /// <summary>DSCP marks on video (AF41), audio and input (EF) in Wi-Fi mode, so a router with WMM
     /// lets them ahead of other traffic - see Native/QosMarking. The Switch marks its input the same
     /// way when told so (control message Options).</summary>
@@ -169,6 +187,10 @@ public sealed class Config
                 if (cfg is not null)
                 {
                     cfg.MigrateLegacyPorts();
+                    // A file from before the setting existed was running in Wi-Fi mode - Auto is
+                    // the default for new installs only.
+                    if (!json.Contains("\"ConnectionMode\"", StringComparison.Ordinal))
+                        cfg.ConnectionMode = Session.ConnectionMode.Wifi;
                     // Saved by 0.2.5 (it had the adaptive preset): back to p3/ll once - the key is
                     // gone from the file after this save.
                     if (json.Contains("\"NvencAdaptive\"", StringComparison.Ordinal))
@@ -235,13 +257,14 @@ public sealed class Config
         }
     }
 
-    /// <summary>Wi-Fi (default): the PC dials the Switch at <see cref="ClientIp"/>. Internet
-    /// (experimental): a paired Switch dials the PC on UDP <see cref="Session.InternetSession.Port"/>,
-    /// encrypted (Session/PairedDevices, InternetCrypto). Applied the next time streaming is turned on.</summary>
     /// <summary>Interface language of the PC app (Auto = Windows' display language).</summary>
     public UiLanguage Language { get; set; } = UiLanguage.Auto;
 
-    public Session.ConnectionMode ConnectionMode { get; set; } = Session.ConnectionMode.Wifi;
+    /// <summary>Wi-Fi: the PC dials the Switch at <see cref="ClientIp"/>. Internet (experimental): a
+    /// paired Switch dials the PC on UDP <see cref="Session.InternetSession.Port"/>, encrypted
+    /// (Session/PairedDevices, InternetCrypto). Auto (default): both at once, the Switch picks.
+    /// Applied the next time streaming is turned on.</summary>
+    public Session.ConnectionMode ConnectionMode { get; set; } = Session.ConnectionMode.Auto;
 
     /// <summary>This PC's id in Internet mode (8 characters, generated on first use) - a paired Switch
     /// learns it, and a rendezvous server will use it to find this PC.</summary>
@@ -255,6 +278,7 @@ public sealed class Config
     /// <summary>The server's access key, if it has one.</summary>
     public string RendezvousKey { get; set; } = "";
 
-    /// <summary>Wi-Fi needs the Switch's address; in Internet mode the Switch finds the PC itself.</summary>
-    public bool IsValid() => ConnectionMode == Session.ConnectionMode.Internet || !string.IsNullOrWhiteSpace(ClientIp);
+    /// <summary>Wi-Fi needs the Switch's address; in Internet and Auto mode the Switch can find the
+    /// PC itself.</summary>
+    public bool IsValid() => ConnectionMode != Session.ConnectionMode.Wifi || !string.IsNullOrWhiteSpace(ClientIp);
 }

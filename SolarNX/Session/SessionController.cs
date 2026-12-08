@@ -46,7 +46,7 @@ public sealed class SessionController : ISessionController
 
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
-    private TcpClient? _currentClient;
+    private volatile TcpClient? _currentClient;
 
     // Control messages for the current connection (Session/ControlWire.cs) - queued by SendControl
     // from any thread and written by one writer task, so frames never interleave on the stream. Null
@@ -55,6 +55,18 @@ public sealed class SessionController : ISessionController
     private volatile Channel<byte[]>? _controlQueue;
     private volatile PeerVersion? _sessionPeer;
     private bool _loggedBlocked;
+    private string? _failedIp; // the address whose connect failure was already logged
+
+    // Auto mode hooks (Session/AutoSession) - unset in plain Wi-Fi mode.
+    /// <summary>True while the other transport streams: no dialing then.</summary>
+    internal Func<bool>? HoldDialing { get; init; }
+    /// <summary>Asked before a session starts; false drops the connection instead.</summary>
+    internal Func<bool>? TryBeginSession { get; init; }
+    /// <summary>One log line per unreachable address instead of one per retry.</summary>
+    internal bool QuietConnectFailures { get; init; }
+
+    /// <summary>A HID connection to the Switch is open, with or without a session on it.</summary>
+    internal bool IsLinkUp => _currentClient is not null;
 
     // Liveness hook (optional, wired by AppOrchestrator): answers "is the Switch app definitely
     // still alive?", backed by the library channel's LastContactUtc. Only consulted on the
@@ -68,8 +80,19 @@ public sealed class SessionController : ISessionController
 
     public PeerVersion? SessionPeer => _sessionPeer;
 
-    // Wi-Fi keeps the 0.2.4 behaviour: every session end closes the game.
-    public bool LastStopWasDropout => false;
+    // Wi-Fi keeps the 0.2.4 behaviour: every session end closes the game - except an Auto mode
+    // takeover (DropForTakeover), where the player is still there, just on the other path.
+    public bool LastStopWasDropout => _takenOver;
+    private volatile bool _takenOver;
+
+    /// <summary>Auto mode: the Switch moved to the Internet path. Like <see cref="ForceDisconnect"/>,
+    /// but the session ends as a dropout, so a library game keeps running for it.</summary>
+    internal void DropForTakeover()
+    {
+        if (_currentClient is null) return;
+        _takenOver = true;
+        ForceDisconnect();
+    }
 
     /// <param name="clientAliveOverride">Optional: true when some other channel proves the Switch
     /// app is alive right now (the library channel's last successful exchange). Lets the pre-session
@@ -125,7 +148,9 @@ public sealed class SessionController : ISessionController
     {
         while (!ct.IsCancellationRequested)
         {
-            if (!_config.IsValid())
+            // An empty address is valid in Auto mode (the Switch may only ever come over the
+            // internet) - nothing to dial then.
+            if (!_config.IsValid() || string.IsNullOrWhiteSpace(_config.ClientIp) || HoldDialing?.Invoke() == true)
             {
                 await Task.Delay(1000, ct).ContinueWith(_ => { }, TaskScheduler.Default);
                 continue;
@@ -158,14 +183,18 @@ public sealed class SessionController : ISessionController
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Logger.Log("SessionController", $"HID connect to {_config.ClientIp}:{_config.HidPort} failed: {ex.Message}");
+                if (!QuietConnectFailures || _failedIp != _config.ClientIp)
+                    Logger.Log("SessionController", $"HID connect to {_config.ClientIp}:{_config.HidPort} failed: {ex.Message}");
+                _failedIp = _config.ClientIp;
                 client.Dispose();
                 try { await Task.Delay(1000, ct); } catch (TaskCanceledException) { }
                 continue;
             }
 
             Logger.Log("SessionController", $"HID connected to {_config.ClientIp}:{_config.HidPort}");
+            _takenOver = false;
             _currentClient = client;
+            _failedIp = null;
 
             // Sent once, immediately, before any HID input traffic - lets the client size its
             // video/audio buffers from this session's real values instead of guessing. See
@@ -207,9 +236,15 @@ public sealed class SessionController : ISessionController
             {
                 await ReadLoopAsync(client, ct, firstPacket =>
                 {
+                    if (TryBeginSession?.Invoke() == false)
+                    {
+                        Logger.Log("SessionController", "HID closed by host: a session is running over the internet");
+                        return false;
+                    }
                     sessionStarted = true;
                     Logger.Log("SessionController", "first HID packet received - session started");
                     SessionStarted?.Invoke(firstPacket);
+                    return true;
                 }, () => closedByHost = true);
                 // "(remote closed)" is now the honest end reason for this branch: ReadLoopAsync only
                 // reaches here via a 0-byte read (the Switch closed the connection) or host-side
@@ -260,7 +295,7 @@ public sealed class SessionController : ISessionController
         AudioChannels = (uint)config.AudioChannels,
     };
 
-    private async Task ReadLoopAsync(TcpClient client, CancellationToken ct, Action<HidPacket> onFirstPacket, Action onClosedByHost)
+    private async Task ReadLoopAsync(TcpClient client, CancellationToken ct, Func<HidPacket, bool> onFirstPacket, Action onClosedByHost)
     {
         var stream = client.GetStream();
         var buffer = new byte[4096];
@@ -361,8 +396,12 @@ public sealed class SessionController : ISessionController
                     }
                     if (!firedStart)
                     {
+                        if (!onFirstPacket(packet))
+                        {
+                            onClosedByHost();
+                            return;
+                        }
                         firedStart = true;
-                        onFirstPacket(packet);
                     }
                     PacketReceived?.Invoke(packet);
                 }

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -20,6 +21,7 @@
 #include "../common/logger/logger.h"
 #include "../common/appstate/appstate.h"
 #include "../control/control.h"
+#include "../discovery/discovery.h"
 
 #define WIRE_MAGIC     0x55584E53u // "SNXU"
 #define WIRE_VERSION   2
@@ -51,6 +53,8 @@ enum {
     TYPE_PUNCH = 20,          // PC -> PC's own NAT only; never handled here
     TYPE_CONTROL = 21,        // protocol 1.1: PC -> here, u8 type + payload (control/control.h)
     TYPE_CLIENT_CONTROL = 22, // protocol 1.1: here -> PC
+    TYPE_PROFILE = 23,        // protocol 1.3: PC -> here, the rendezvous server, key and PC id
+    TYPE_CLIENT_LOG = 24,     // here -> PC: u32 chunk seq, log bytes
 };
 
 enum {
@@ -80,6 +84,11 @@ enum {
 #define LOOKUP_REFRESH   (15 * TICKS_PER_SECOND)  // not connected: ask the server again (the PC's address may change)
 #define DIRECT_GRACE     (5 * TICKS_PER_SECOND)   // no answer over the direct path this long: try the relay
 
+#define DISCOVERY_INTERVAL   (3 * TICKS_PER_SECOND)  // not connected: look on the local network this often
+#define DISCOVERY_TIMEOUT_MS 400
+#define AUTO_LAN_MISSES      2 // Auto: looks without an answer before the Internet is tried
+#define AUTO_LAN_SEEN        2 // Auto: LAN answers in a row before an idle Internet connection is dropped
+
 // Same core/priority as the HID and library threads it replaces in this mode; idle between
 // datagrams. Buffers are static, so a small stack is enough.
 #define TRANSPORT_THREAD_STACK_SIZE 0x8000
@@ -95,6 +104,7 @@ static Mutex s_mutex;
 static struct sockaddr_in s_pc;
 static bool s_pcValid = false;
 static bool s_connected = false;
+static SolarNxSessionConfig s_config; // from the Welcome
 static CryptoSessionKeys s_keys;
 static uint64_t s_sendCounter = 0;
 static CryptoReplayWindow s_replay;
@@ -108,12 +118,30 @@ static bool s_serverValid = false;
 static bool s_peerKnown = false;
 static bool s_relayAllowed = false;
 static bool s_relay = false;
+static bool s_haveKeys = false;      // a Welcome arrived at some point - s_keys can seal a Bye
+static bool s_relayDropped = false;  // disconnect() cleared the route ...
+static bool s_droppedViaRelay = false; // ... and this is what it was
 static uint64_t s_peerAt = 0;
 static uint64_t s_lastLookup = 0;
 static int s_unansweredLookups = 0;
 static char s_rvPcId[SETTINGS_HOST_ID_SIZE + 1] = "";
 static uint8_t s_rvKey[RV_KEY];
 static uint8_t s_relayBuffer[2048 + 8 + SETTINGS_HOST_ID_SIZE + RV_KEY];
+
+// The PC found on the local network - transport thread only. While s_lan, s_pc is that endpoint and
+// the server is ignored; s_relookup asks the loop to go back to the server / typed address.
+static bool s_lan = false;
+static bool s_relookup = false;
+static uint64_t s_lastDiscovery = 0;
+
+// Auto mode - transport thread only (s_auto is set before it starts). Only ROUTE_INTERNET says Hello.
+typedef enum { ROUTE_SEARCHING, ROUTE_LAN, ROUTE_INTERNET } Route;
+static bool s_auto = false;
+static Route s_route = ROUTE_SEARCHING;
+static int s_lanMisses = 0;
+static int s_lanSeen = 0;              // connected but idle: LAN answers in a row
+static bool s_inSession = false;       // under s_mutex: the HID thread holds this transport for a game
+static atomic_bool s_dropped = false;  // Bye/End done elsewhere: the thread has to start over
 
 static _Atomic int s_status = TransportStatus_NoAddress;
 static atomic_bool s_ended = false;
@@ -130,6 +158,7 @@ static uint8_t s_pairSwitchNonce[CRYPTO_NONCE_SIZE], s_pairKey[32];
 static uint64_t s_pairDeadline = 0;
 
 static uint8_t s_rxBuffer[2048];
+static atomic_uint s_audioForwarded, s_forwardFailed; // loopback hand-over, see audio.c's heartbeat
 static uint8_t s_plain[2048];
 
 static void writeHeader(uint8_t *packet, uint8_t type)
@@ -171,22 +200,25 @@ static void sendToPcLocked(const uint8_t *packet, size_t length)
     }
 }
 
-static void sendPlain(uint8_t type, const void *payload, size_t length)
+static bool sendPlain(uint8_t type, const void *payload, size_t length)
 {
     uint8_t packet[WIRE_HEADER + 128];
+    if (length > sizeof(packet) - WIRE_HEADER)
+        return false;
     writeHeader(packet, type);
     memcpy(packet + WIRE_HEADER, payload, length);
     mutexLock(&s_mutex);
     sendToPcLocked(packet, WIRE_HEADER + length);
     mutexUnlock(&s_mutex);
+    return true;
 }
 
 // Sealed with this session's Switch->PC keys; false if there is no session.
 static bool sendSealed(uint8_t type, const void *payload, size_t length)
 {
     uint8_t header[WIRE_HEADER];
-    uint8_t packet[WIRE_HEADER + sizeof(SolarNxHidPacket) + CRYPTO_OVERHEAD];
-    if (length > sizeof(SolarNxHidPacket))
+    uint8_t packet[WIRE_HEADER + 1 + CONTROL_MAX_PAYLOAD + CRYPTO_OVERHEAD];
+    if (length > 1 + CONTROL_MAX_PAYLOAD)
         return false;
     writeHeader(header, type);
     mutexLock(&s_mutex);
@@ -199,6 +231,33 @@ static bool sendSealed(uint8_t type, const void *payload, size_t length)
     }
     mutexUnlock(&s_mutex);
     return ok;
+}
+
+// Auto: Bye and "disconnected" in one step, so no path choice sees a session that is on its way out.
+// Returns -1 (nothing done) if onlyIfIdle and a game holds the transport, else whether it was connected.
+static int byeAndDrop(bool onlyIfIdle)
+{
+    uint8_t header[WIRE_HEADER];
+    uint8_t packet[WIRE_HEADER + CRYPTO_OVERHEAD];
+    writeHeader(header, TYPE_BYE);
+    mutexLock(&s_mutex);
+    if (onlyIfIdle && s_inSession)
+    {
+        mutexUnlock(&s_mutex);
+        return -1;
+    }
+    bool was = s_connected;
+    for (int i = 0; was && i < 3; i++) // a lost Bye would leave the PC waiting for its input timeout
+    {
+        size_t size = cryptoSeal(packet, s_keys.encSwitchToPc, s_keys.macSwitchToPc, ++s_sendCounter,
+            header, sizeof(header), "", 0);
+        sendToPcLocked(packet, size);
+    }
+    s_connected = false;
+    s_inSession = false;
+    mutexUnlock(&s_mutex);
+    atomic_store(&s_dropped, true);
+    return was;
 }
 
 // "host" or "host:port" -> *out. getaddrinfo goes through the console's DNS, so a domain works too.
@@ -251,7 +310,7 @@ static void resolvePc(const char *address)
         logWrite("transport", "PC address %s -> %s:%d", address, inet_ntoa(resolved.sin_addr), port);
     else
         logWrite("transport", "cannot resolve PC address '%s'", address);
-    atomic_store(&s_status, ok ? TransportStatus_Waiting : (host[0] == '\0' ? TransportStatus_NoAddress : TransportStatus_BadAddress));
+    atomic_store(&s_status, ok ? TransportStatus_Waiting : (host[0] == '\0' ? TransportStatus_Searching : TransportStatus_BadAddress));
 }
 
 static void disconnect(TransportStatus status)
@@ -261,6 +320,11 @@ static void disconnect(TransportStatus status)
     s_connected = false;
     if (s_useServer)
     {
+        if (was)
+        {
+            s_relayDropped = true;
+            s_droppedViaRelay = s_relay;
+        }
         s_peerKnown = false; // ask the server again - the PC's public address may have changed
         s_relay = false;
     }
@@ -269,6 +333,17 @@ static void disconnect(TransportStatus status)
     if (was)
         logWrite("transport", "lost the PC - starting over");
     atomic_store(&s_status, status);
+}
+
+// Transport thread: finishes what byeAndDrop() started - new nonce, and a fresh look at the LAN
+// before the next Hello.
+static void finishDrop(void)
+{
+    if (!atomic_exchange(&s_dropped, false))
+        return;
+    int status = atomic_load(&s_status);
+    disconnect(status == TransportStatus_Connected ? TransportStatus_Waiting : (TransportStatus)status);
+    s_lastDiscovery = 0;
 }
 
 // --- Pairing ---
@@ -364,6 +439,8 @@ static void handlePairResult(const uint8_t *payload, size_t length)
     hostId[WIRE_HOST_ID] = '\0';
     settingsSetPairing(s_pairKey, hostId);
     s_pairState = PAIR_IDLE;
+    if (s_auto)
+        s_lastDiscovery = svcGetSystemTick(); // let "paired" show before the next look replaces it
     disconnect(TransportStatus_Paired);
     logWrite("transport", "paired with PC %s", hostId);
 }
@@ -388,6 +465,7 @@ static void handleWelcome(const uint8_t *packet, size_t length)
     if (length < aadSize + CRYPTO_OVERHEAD || !settingsGetPairing(pairKey, hostId))
         return;
 
+    finishDrop(); // a Welcome for the session just ended must not bring it back
     mutexLock(&s_mutex);
     bool already = s_connected;
     mutexUnlock(&s_mutex);
@@ -417,10 +495,15 @@ static void handleWelcome(const uint8_t *packet, size_t length)
 
     SolarNxSessionConfig config;
     memcpy(&config, s_plain, sizeof(config));
-    networkSetSessionConfig(&config);
+    // Auto: network.c publishes it when it picks this path - until then the config may be a Wi-Fi session's.
+    if (!s_auto || networkInternetSessionActive())
+        networkSetSessionConfig(&config);
 
     mutexLock(&s_mutex);
     s_keys = keys;
+    s_haveKeys = true;
+    s_relayDropped = false;
+    s_config = config;
     s_sendCounter = 0;
     memset(&s_replay, 0, sizeof(s_replay));
     cryptoReplayAccept(&s_replay, counter);
@@ -429,6 +512,59 @@ static void handleWelcome(const uint8_t *packet, size_t length)
     atomic_store(&s_lastValidFromPc, svcGetSystemTick());
     atomic_store(&s_status, TransportStatus_Connected);
     logWrite("transport", "connected to the PC (encrypted session)");
+}
+
+static bool printable(const uint8_t *text, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+        if (text[i] < 0x20)
+            return false; // the settings file is line-based
+    return true;
+}
+
+// u8 serverLen, server, u8 keyLen, key, hostId[8].
+static void handleProfile(const uint8_t *payload, size_t length)
+{
+    if (length < 1)
+        return;
+    size_t serverLength = payload[0];
+    // No server on the PC: ignore the whole profile, never wipe what was typed here. At most 127 bytes -
+    // the settings keep the terminating NUL within SETTINGS_ADDRESS_MAX. An empty key is valid (open server).
+    if (serverLength == 0 || serverLength >= SETTINGS_ADDRESS_MAX || length < 1 + serverLength + 1)
+        return;
+    const uint8_t *serverBytes = payload + 1;
+    size_t keyLength = payload[1 + serverLength];
+    if (keyLength > RV_KEY || length < 1 + serverLength + 1 + keyLength + WIRE_HOST_ID)
+        return;
+    const uint8_t *keyBytes = serverBytes + serverLength + 1;
+    const uint8_t *idBytes = keyBytes + keyLength;
+    if (!printable(serverBytes, serverLength) || !printable(keyBytes, keyLength) || !printable(idBytes, WIRE_HOST_ID))
+        return;
+
+    char server[SETTINGS_ADDRESS_MAX], key[RV_KEY + 1], hostId[WIRE_HOST_ID + 1];
+    memcpy(server, serverBytes, serverLength);
+    server[serverLength] = '\0';
+    memcpy(key, keyBytes, keyLength);
+    key[keyLength] = '\0';
+    memcpy(hostId, idBytes, WIRE_HOST_ID);
+    hostId[WIRE_HOST_ID] = '\0';
+
+    char oldServer[SETTINGS_ADDRESS_MAX], oldKey[RV_KEY + 1], oldId[WIRE_HOST_ID + 1];
+    settingsGetServer(oldServer, sizeof(oldServer));
+    settingsGetServerKey(oldKey, sizeof(oldKey));
+    settingsGetPcId(oldId);
+    bool serverChanged = strcmp(server, oldServer) != 0;
+    bool keyChanged = strcmp(key, oldKey) != 0;
+    bool idChanged = strcasecmp(hostId, oldId) != 0; // settingsSetPcId upper-cases
+    if (!serverChanged && !keyChanged && !idChanged)
+        return;
+    if (serverChanged)
+        settingsSetServer(server);
+    if (keyChanged)
+        settingsSetServerKey(key);
+    if (idChanged)
+        settingsSetPcId(hostId);
+    logWrite("transport", "received internet profile from the PC (server %s)", server);
 }
 
 static void handleSealed(uint8_t type, const uint8_t *packet, size_t length)
@@ -456,6 +592,9 @@ static void handleSealed(uint8_t type, const uint8_t *packet, size_t length)
     {
     case TYPE_END:
         atomic_store(&s_ended, true);
+        // Auto, no game holding the transport: disconnected at once (else the HID thread's close does it).
+        if (s_auto)
+            byeAndDrop(true);
         break;
     case TYPE_VIDEO:
     case TYPE_AUDIO:
@@ -465,7 +604,10 @@ static void handleSealed(uint8_t type, const uint8_t *packet, size_t length)
         local.sin_family = AF_INET;
         local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         local.sin_port = htons(type == TYPE_VIDEO ? SOLARNX_VIDEO_PORT : SOLARNX_AUDIO_PORT);
-        sendto(s_sock, payload, (size_t)size, 0, (struct sockaddr *)&local, sizeof(local));
+        if (sendto(s_sock, payload, (size_t)size, 0, (struct sockaddr *)&local, sizeof(local)) < 0)
+            atomic_fetch_add(&s_forwardFailed, 1);
+        else if (type == TYPE_AUDIO)
+            atomic_fetch_add(&s_audioForwarded, 1);
         break;
     }
     case TYPE_LIB_OFFER:
@@ -488,6 +630,9 @@ static void handleSealed(uint8_t type, const uint8_t *packet, size_t length)
             memcpy(reply + 8, &revision, 4);
             sendSealed(TYPE_LIB_REPLY, reply, sizeof(reply));
         }
+        break;
+    case TYPE_PROFILE:
+        handleProfile(payload, (size_t)size);
         break;
     case TYPE_CONTROL:
         if (size >= 1)
@@ -720,6 +865,271 @@ static bool fromPc(const struct sockaddr_in *from)
     return ok;
 }
 
+// For pairing (or before it): the chosen PC if it is there, else the only one with its Internet
+// listener up. *several: more than one has it and none of them is the chosen one.
+static bool findPcToPair(DiscoveredPc *out, bool *several)
+{
+    // The merged list, not this probe alone: one lost reply must not make another PC look like the only one.
+    DiscoveredPc list[DISCOVERY_MAX_PCS];
+    discoveryFindAll(list, DISCOVERY_MAX_PCS, DISCOVERY_TIMEOUT_MS);
+    int count = discoveryGetList(list, DISCOVERY_MAX_PCS);
+    char id[SETTINGS_HOST_ID_SIZE + 1], name[SETTINGS_PC_NAME_SIZE + 1];
+    settingsGetLanPc(id, name);
+
+    int usable = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (!(list[i].flags & DISCOVERY_FLAG_INTERNET_LISTENER))
+            continue;
+        if (strcasecmp(list[i].hostId, id) == 0)
+        {
+            *out = list[i];
+            return true;
+        }
+        if (usable++ == 0)
+            *out = list[i];
+    }
+    *several = usable > 1;
+    return usable == 1;
+}
+
+static void useLanEndpoint(const DiscoveredPc *pc)
+{
+    mutexLock(&s_mutex);
+    bool changed = !s_lan || s_pc.sin_addr.s_addr != pc->addr.sin_addr.s_addr || s_pc.sin_port != pc->addr.sin_port;
+    s_pc = pc->addr;
+    s_pcValid = true;
+    s_useServer = false;
+    s_relay = false;
+    mutexUnlock(&s_mutex);
+    s_lan = true;
+    if (changed)
+        logWrite("transport", "found PC %s on the LAN at %s:%u", pc->name, inet_ntoa(pc->addr.sin_addr), ntohs(pc->addr.sin_port));
+}
+
+static bool dropLanEndpoint(void)
+{
+    if (!s_lan)
+        return false;
+    mutexLock(&s_mutex);
+    s_pcValid = false;
+    mutexUnlock(&s_mutex);
+    s_lan = false;
+    s_relookup = true;
+    return true;
+}
+
+// A pairing refusal or failure stays on screen until the user does something else.
+static void setIdleStatus(TransportStatus status)
+{
+    int current = atomic_load(&s_status);
+    if (current != TransportStatus_PairingRefused && current != TransportStatus_PairingFailed)
+        atomic_store(&s_status, status);
+}
+
+// Auto: leave the PC to the Wi-Fi path - end whatever Internet session there is and say nothing.
+static void yieldToLan(TransportStatus status)
+{
+    int connected = byeAndDrop(true);
+    if (connected < 0)
+        return; // a game took the transport meanwhile
+    atomic_store(&s_dropped, false); // finished right here
+    if (connected || s_route != ROUTE_LAN)
+    {
+        disconnect(atomic_load(&s_status)); // also a new nonce: a late Welcome must not reconnect
+        logWrite("transport", "the PC is on the local network - leaving it to Wi-Fi");
+    }
+    s_route = ROUTE_LAN;
+    s_lanMisses = 0;
+    dropLanEndpoint();
+    setIdleStatus(status);
+}
+
+// The chosen PC, else the paired one; empty with neither.
+static void wantedPcId(char id[SETTINGS_HOST_ID_SIZE + 1])
+{
+    char name[SETTINGS_PC_NAME_SIZE + 1];
+    settingsGetLanPc(id, name);
+    uint8_t key[32];
+    char hostId[WIRE_HOST_ID + 1];
+    if (id[0] == '\0' && settingsGetPairing(key, hostId))
+        snprintf(id, SETTINGS_HOST_ID_SIZE + 1, "%s", hostId);
+}
+
+// Auto mode, outside pairing: which way to the PC. True = the Internet way (server, Hello).
+static bool autoStep(uint64_t now)
+{
+    // Wi-Fi wins over an Internet session that isn't carrying the game.
+    if (networkHidConnected())
+    {
+        yieldToLan(TransportStatus_Lan);
+        return false;
+    }
+    mutexLock(&s_mutex);
+    bool connected = s_connected;
+    bool inSession = s_inSession;
+    mutexUnlock(&s_mutex);
+    char id[SETTINGS_HOST_ID_SIZE + 1];
+    DiscoveredPc pc;
+    if (connected)
+    {
+        if (inSession)
+        {
+            s_lanSeen = 0;
+            return true; // a game is never given up because the PC shows up on the LAN
+        }
+        if (s_lastDiscovery != 0 && now - s_lastDiscovery < DISCOVERY_INTERVAL)
+            return true;
+        s_lastDiscovery = now;
+        wantedPcId(id);
+        bool onLan = id[0] != '\0' && discoveryFind(id, DISCOVERY_TIMEOUT_MS, &pc) && pc.mode != DISCOVERY_MODE_INTERNET;
+        s_lanSeen = onLan ? s_lanSeen + 1 : 0;
+        if (s_lanSeen < AUTO_LAN_SEEN)
+            return true;
+        s_lanSeen = 0;
+        yieldToLan(TransportStatus_Lan);
+        return false;
+    }
+    s_lanSeen = 0;
+    if (s_lastDiscovery != 0 && now - s_lastDiscovery < DISCOVERY_INTERVAL)
+        return s_route == ROUTE_INTERNET;
+    s_lastDiscovery = now;
+
+    // The wanted PC; with none, the only one there is.
+    wantedPcId(id);
+    bool found = false;
+    if (id[0] != '\0')
+    {
+        found = discoveryFind(id, DISCOVERY_TIMEOUT_MS, &pc);
+    }
+    else
+    {
+        DiscoveredPc list[DISCOVERY_MAX_PCS];
+        discoveryFindAll(list, DISCOVERY_MAX_PCS, DISCOVERY_TIMEOUT_MS);
+        int count = discoveryGetList(list, DISCOVERY_MAX_PCS);
+        if (count > 1)
+        {
+            yieldToLan(TransportStatus_ChoosePc);
+            return false;
+        }
+        found = count == 1;
+        if (found)
+            pc = list[0];
+    }
+
+    if (found && pc.mode != DISCOVERY_MODE_INTERNET)
+    {
+        yieldToLan(TransportStatus_Lan);
+        return false;
+    }
+    if (found && (pc.flags & DISCOVERY_FLAG_INTERNET_LISTENER))
+    {
+        s_route = ROUTE_INTERNET;
+        s_lanMisses = 0;
+        useLanEndpoint(&pc);
+        int status = atomic_load(&s_status);
+        if (status == TransportStatus_Searching || status == TransportStatus_ChoosePc || status == TransportStatus_Lan)
+            atomic_store(&s_status, TransportStatus_Waiting);
+        return true;
+    }
+
+    if (s_lanMisses < AUTO_LAN_MISSES)
+        s_lanMisses++;
+    if (s_lanMisses < AUTO_LAN_MISSES)
+    {
+        if (s_route == ROUTE_SEARCHING)
+            setIdleStatus(TransportStatus_Searching);
+        return s_route == ROUTE_INTERNET;
+    }
+
+    char server[SETTINGS_ADDRESS_MAX], address[SETTINGS_ADDRESS_MAX];
+    settingsGetServer(server, sizeof(server));
+    settingsGetPcAddress(address, sizeof(address));
+    bool nowhere = server[0] == '\0' && address[0] == '\0';
+    bool dropped = dropLanEndpoint();
+    if (s_route != ROUTE_INTERNET)
+    {
+        s_route = ROUTE_INTERNET;
+        s_relookup = true; // possibly another network now - resolve again
+        setIdleStatus(nowhere ? TransportStatus_Searching : TransportStatus_Waiting);
+        logWrite("transport", "the PC is not on the local network - trying the Internet");
+        return false; // the loop resolves first
+    }
+    if (nowhere)
+        setIdleStatus(TransportStatus_Searching);
+    return !dropped;
+}
+
+// Not connected: look for the PC on the local network first, every DISCOVERY_INTERVAL. Found with
+// its Internet listener up, it becomes the endpoint. False if the LAN endpoint was just dropped and
+// the loop has to resolve the server / typed address again before anything is sent.
+static bool lanStep(uint64_t now)
+{
+    if (s_auto)
+    {
+        if (s_pairState == PAIR_IDLE)
+            return autoStep(now);
+        // Pairing goes over this transport wherever the PC is, with the rules below.
+        s_route = ROUTE_SEARCHING;
+        s_lanMisses = 0;
+    }
+    mutexLock(&s_mutex);
+    bool connected = s_connected;
+    mutexUnlock(&s_mutex);
+    // Not in the middle of a pairing exchange: it has to stay with the PC it started with.
+    if (connected || s_pairState == PAIR_NONCE || s_pairState == PAIR_CODE)
+        return true;
+    if (s_lastDiscovery != 0 && now - s_lastDiscovery < DISCOVERY_INTERVAL)
+        return true;
+    bool firstLook = s_lastDiscovery == 0; // of this connect attempt: before the server is asked
+    s_lastDiscovery = now;
+
+    uint8_t key[32];
+    char hostId[WIRE_HOST_ID + 1];
+    bool paired = settingsGetPairing(key, hostId);
+    // Paired: only that PC. While pairing, any - a Switch paired with one PC can then pair with another.
+    DiscoveredPc pc;
+    bool several = false;
+    bool found;
+    if (paired && s_pairState == PAIR_IDLE)
+    {
+        // One lost broadcast must not send a Switch at home to the server: ask twice where it matters.
+        found = discoveryFind(hostId, DISCOVERY_TIMEOUT_MS, &pc);
+        if (!found && (firstLook || s_lan))
+            found = discoveryFind(hostId, DISCOVERY_TIMEOUT_MS, &pc);
+        found = found && (pc.flags & DISCOVERY_FLAG_INTERNET_LISTENER);
+        if (!found && firstLook)
+            logWrite("transport", "no answer from the paired PC on the LAN");
+    }
+    else
+    {
+        found = findPcToPair(&pc, &several);
+    }
+    int status = atomic_load(&s_status);
+
+    if (found)
+    {
+        useLanEndpoint(&pc);
+        if (status == TransportStatus_NoAddress || status == TransportStatus_BadAddress || status >= TransportStatus_ServerNotFound)
+            atomic_store(&s_status, s_pairState != PAIR_IDLE ? TransportStatus_Pairing : TransportStatus_Waiting);
+        return true;
+    }
+
+    if (dropLanEndpoint())
+    {
+        logWrite("transport", "the PC no longer answers on the LAN");
+        return false;
+    }
+
+    char server[SETTINGS_ADDRESS_MAX], address[SETTINGS_ADDRESS_MAX];
+    settingsGetServer(server, sizeof(server));
+    settingsGetPcAddress(address, sizeof(address));
+    if (server[0] == '\0' && address[0] == '\0' && status != TransportStatus_Paired &&
+        status != TransportStatus_PairingRefused && status != TransportStatus_PairingFailed)
+        atomic_store(&s_status, several ? TransportStatus_ChoosePc : TransportStatus_Searching);
+    return true;
+}
+
 // Once a second: pairing retries, or Hello until connected, then Keepalive.
 static void periodic(uint64_t now)
 {
@@ -734,9 +1144,12 @@ static void periodic(uint64_t now)
         cryptoKeyPair(s_pairPrivate, s_pairPublic);
         s_pairState = PAIR_START;
         s_pairDeadline = now + PAIRING_TIMEOUT;
+        s_lastDiscovery = 0; // look on the LAN right away
         logWrite("transport", "pairing started");
     }
 
+    if (!lanStep(now))
+        return;
     if (!serverStep(now))
         return;
 
@@ -768,6 +1181,7 @@ static void periodic(uint64_t now)
     {
         disconnect(TransportStatus_Waiting);
         connected = false;
+        s_lastDiscovery = 0; // look on the LAN again before anything goes to the server
     }
     if (connected)
         sendSealed(TYPE_KEEPALIVE, "", 0);
@@ -788,11 +1202,21 @@ static void transportThreadFunc(void *arg)
     {
         uint64_t now = svcGetSystemTick();
 
+        finishDrop();
+        if (s_relookup)
+        {
+            s_relookup = false;
+            serverResolvedFor[0] = '\x01';
+        }
+
         settingsGetServer(server, sizeof(server));
         mutexLock(&s_mutex);
         bool serverValid = s_serverValid;
+        bool connected = s_connected;
         mutexUnlock(&s_mutex);
-        if (strcmp(server, serverResolvedFor) != 0 || (!serverValid && server[0] != '\0' && now - lastServerResolve > RESOLVE_RETRY))
+        // Resolving replaces the endpoint: never during a session, nor while the LAN one is in use.
+        bool mayResolve = !connected && !s_lan && (!s_auto || s_route == ROUTE_INTERNET || s_pairState != PAIR_IDLE);
+        if (mayResolve && (strcmp(server, serverResolvedFor) != 0 || (!serverValid && server[0] != '\0' && now - lastServerResolve > RESOLVE_RETRY)))
         {
             snprintf(serverResolvedFor, sizeof(serverResolvedFor), "%s", server);
             resolveServer(server);
@@ -800,7 +1224,7 @@ static void transportThreadFunc(void *arg)
             resolvedFor[0] = '\x01'; // back to the plain address if the server was removed
         }
 
-        if (server[0] == '\0')
+        if (mayResolve && server[0] == '\0')
         {
             settingsGetPcAddress(address, sizeof(address));
             mutexLock(&s_mutex);
@@ -824,17 +1248,26 @@ static void transportThreadFunc(void *arg)
         struct sockaddr_in from;
         socklen_t fromLength = sizeof(from);
         ssize_t n = recvfrom(s_sock, s_rxBuffer, sizeof(s_rxBuffer), 0, (struct sockaddr *)&from, &fromLength);
-        if (n > 0 && fromServer(&from))
+        if (n > 0 && !s_lan && fromServer(&from)) // a late Peer must not replace the LAN endpoint
             handleServerDatagram(s_rxBuffer, (size_t)n);
         else if (n > 0 && fromPc(&from))
             handleDatagram(s_rxBuffer, (size_t)n);
     }
 }
 
+void transportGetForwardStats(uint32_t *audio, uint32_t *failed)
+{
+    *audio = atomic_load(&s_audioForwarded);
+    *failed = atomic_load(&s_forwardFailed);
+}
+
 bool transportStart(void)
 {
     mutexInit(&s_mutex);
     cryptoRandom(s_switchNonce, sizeof(s_switchNonce));
+    s_auto = settingsGetStartupMode() == SettingsConnection_Auto;
+    if (s_auto)
+        atomic_store(&s_status, TransportStatus_Searching);
 
     s_sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (s_sock < 0)
@@ -855,7 +1288,7 @@ bool transportStart(void)
         s_sock = -1;
         return false;
     }
-    logWrite("transport", "Internet mode (experimental) - UDP transport started");
+    logWrite("transport", "%s - UDP transport started", s_auto ? "Auto mode" : "Internet mode (experimental)");
     return true;
 }
 
@@ -887,6 +1320,9 @@ const char *transportStatusText(TransportStatus status)
     case TransportStatus_ServerBadKey: return tr(Str_StatusServerBadKey);
     case TransportStatus_ServerNoPc: return tr(Str_StatusServerNoPc);
     case TransportStatus_NoPcId: return tr(Str_StatusNoPcId);
+    case TransportStatus_Searching: return tr(Str_StatusSearching);
+    case TransportStatus_ChoosePc: return tr(Str_StatusChoosePc);
+    case TransportStatus_Lan: return tr(Str_StatusLan);
     }
     return "";
 }
@@ -911,18 +1347,34 @@ void transportBeginSession(void)
     atomic_store(&s_ended, false);
 }
 
-bool transportWaitWelcome(void)
+bool transportWaitWelcome(SolarNxSessionConfig *config)
 {
     while (appIsRunning())
     {
         mutexLock(&s_mutex);
         bool connected = s_connected;
+        if (connected)
+            *config = s_config;
         mutexUnlock(&s_mutex);
         if (connected)
             return true;
         svcSleepThread(50000000ULL); // 50ms - the next Hello (<=1s) brings a Welcome
     }
     return false;
+}
+
+bool transportClaimSession(SolarNxSessionConfig *config)
+{
+    mutexLock(&s_mutex);
+    bool connected = s_connected;
+    if (connected)
+    {
+        *config = s_config;
+        s_inSession = true;
+        atomic_store(&s_ended, false);
+    }
+    mutexUnlock(&s_mutex);
+    return connected;
 }
 
 bool transportSendInput(const SolarNxHidPacket *pkt)
@@ -945,8 +1397,40 @@ bool transportSendControl(uint8_t type, const void *payload, size_t length)
     return sendSealed(TYPE_CLIENT_CONTROL, data, 1 + length);
 }
 
+void transportSendExitBye(void)
+{
+    if (!s_haveKeys)
+        return;
+    uint8_t header[WIRE_HEADER];
+    uint8_t packet[WIRE_HEADER + 1 + CRYPTO_OVERHEAD];
+    const uint8_t appClosing = 1;
+    writeHeader(header, TYPE_BYE);
+    mutexLock(&s_mutex);
+    if (s_relayDropped)
+        s_relay = s_droppedViaRelay;
+    for (int i = 0; i < 3; i++)
+    {
+        size_t size = cryptoSeal(packet, s_keys.encSwitchToPc, s_keys.macSwitchToPc, ++s_sendCounter,
+            header, sizeof(header), &appClosing, 1);
+        sendToPcLocked(packet, size);
+    }
+    s_connected = false;
+    mutexUnlock(&s_mutex);
+    logWrite("transport", "app closing - told the PC");
+}
+
+bool transportSendLog(const void *payload, size_t length)
+{
+    return sendSealed(TYPE_CLIENT_LOG, payload, length);
+}
+
 void transportEndSession(void)
 {
+    if (s_auto)
+    {
+        byeAndDrop(false);
+        return;
+    }
     for (int i = 0; i < 3; i++) // a lost Bye would leave the PC waiting for its input timeout
         sendSealed(TYPE_BYE, "", 0);
 }

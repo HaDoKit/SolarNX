@@ -71,10 +71,10 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         ((System.Windows.Controls.ComboBoxItem)LanguageCombo.Items[0]).Content = Loc.T("Settings.LanguageAuto");
         if (ResolutionCombo.Items.Count > 0)
             ((System.Windows.Controls.ComboBoxItem)ResolutionCombo.Items[0]).Content = Loc.T("Settings.ResolutionAuto");
-        if (ConnectionModeCombo.Items.Count == 2)
+        if (ConnectionModeCombo.Items.Count == ConnectionModeOptions.Length)
         {
-            ((System.Windows.Controls.ComboBoxItem)ConnectionModeCombo.Items[0]).Content = Loc.T("Settings.ModeWifi");
-            ((System.Windows.Controls.ComboBoxItem)ConnectionModeCombo.Items[1]).Content = Loc.T("Settings.ModeInternet");
+            for (var i = 0; i < ConnectionModeOptions.Length; i++)
+                ((System.Windows.Controls.ComboBoxItem)ConnectionModeCombo.Items[i]).Content = Loc.T(ConnectionModeOptions[i].Text);
             RefreshConnectionSection();
         }
         if (EncoderCombo.Items.Count > 0)
@@ -174,14 +174,22 @@ public partial class SettingsView : System.Windows.Controls.UserControl
             : Loc.F("Settings.UpdateLatest", AppVersion.Current);
     }
 
+    // The mode combo's items, in the order shown.
+    private static readonly (SolarNX.Session.ConnectionMode Mode, string Text)[] ConnectionModeOptions =
+    [
+        (SolarNX.Session.ConnectionMode.Auto, "Settings.ModeAuto"),
+        (SolarNX.Session.ConnectionMode.Wifi, "Settings.ModeWifi"),
+        (SolarNX.Session.ConnectionMode.Internet, "Settings.ModeInternet"),
+    ];
+
     private void InitConnectionSection()
     {
-        ConnectionModeCombo.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = Loc.T("Settings.ModeWifi") });
-        ConnectionModeCombo.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = Loc.T("Settings.ModeInternet") });
-        ConnectionModeCombo.SelectedIndex = _config.ConnectionMode == SolarNX.Session.ConnectionMode.Internet ? 1 : 0;
+        foreach (var option in ConnectionModeOptions)
+            ConnectionModeCombo.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = Loc.T(option.Text) });
+        ConnectionModeCombo.SelectedIndex = Array.FindIndex(ConnectionModeOptions, o => o.Mode == _config.ConnectionMode);
         ConnectionModeCombo.SelectionChanged += (_, _) =>
         {
-            _config.ConnectionMode = ConnectionModeCombo.SelectedIndex == 1 ? SolarNX.Session.ConnectionMode.Internet : SolarNX.Session.ConnectionMode.Wifi;
+            _config.ConnectionMode = ConnectionModeOptions[Math.Max(0, ConnectionModeCombo.SelectedIndex)].Mode;
             _config.Save();
             RefreshConnectionSection();
         };
@@ -203,7 +211,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
 
     private void RefreshConnectionSection()
     {
-        var internet = _config.ConnectionMode == SolarNX.Session.ConnectionMode.Internet;
+        var internet = _config.ConnectionMode != SolarNX.Session.ConnectionMode.Wifi; // Auto uses it too
         InternetPanel.Visibility = internet ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
         ServerPanel.Visibility = InternetPanel.Visibility;
         if (internet && string.IsNullOrWhiteSpace(_config.HostId))

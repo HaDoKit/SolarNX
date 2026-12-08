@@ -60,9 +60,15 @@ public sealed class SwitchConsole : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private volatile bool _disposed;
 
-    public SwitchConsole(Config config) => _config = config;
+    private readonly Func<ConnectionMode> _effectiveMode;
 
-    private bool Ready => !_disposed && _config.IsValid() && _config.ConnectionMode == ConnectionMode.Wifi;
+    public SwitchConsole(Config config, Func<ConnectionMode> effectiveMode)
+    {
+        _config = config;
+        _effectiveMode = effectiveMode;
+    }
+
+    private bool Ready => !_disposed && !string.IsNullOrWhiteSpace(_config.ClientIp) && _effectiveMode() == ConnectionMode.Wifi;
 
     private enum HostType : byte
     {

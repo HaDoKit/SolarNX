@@ -28,6 +28,7 @@ public sealed class LibraryPusher : IDisposable
     private readonly GameLibrary _library;
     private readonly Action<bool, uint> _onSwitchButtonLayout;
     private readonly Func<Session.InternetSession?> _internetSession;
+    private readonly Func<Session.ConnectionMode> _effectiveMode;
     private readonly Session.SwitchCompatibility _compatibility;
     private readonly object _payloadLock = new();
     private (byte[] Payload, ulong Hash)? _cached;
@@ -73,15 +74,17 @@ public sealed class LibraryPusher : IDisposable
 
     /// <param name="onSwitchButtonLayout">Called (on the thread pool) with the Switch's button layout
     /// and its revision after every exchange - the owner adopts it if it is newer.</param>
-    /// <param name="internetSession">The current session when in Internet mode (null in Wi-Fi mode) -
-    /// the library then goes over its UDP channel to wherever the Switch is, not over TCP.</param>
+    /// <param name="internetSession">The current Internet session (null in Wi-Fi mode).</param>
+    /// <param name="effectiveMode">When it says Internet, the library goes over that session's UDP
+    /// channel to wherever the Switch is, not over TCP.</param>
     /// <param name="compatibility">Gets the Switch's version from every version-3 reply.</param>
-    public LibraryPusher(Config config, GameLibrary library, Action<bool, uint> onSwitchButtonLayout, Func<Session.InternetSession?> internetSession, Session.SwitchCompatibility compatibility)
+    public LibraryPusher(Config config, GameLibrary library, Action<bool, uint> onSwitchButtonLayout, Func<Session.InternetSession?> internetSession, Func<Session.ConnectionMode> effectiveMode, Session.SwitchCompatibility compatibility)
     {
         _config = config;
         _library = library;
         _onSwitchButtonLayout = onSwitchButtonLayout;
         _internetSession = internetSession;
+        _effectiveMode = effectiveMode;
         _compatibility = compatibility;
         _library.Changed += () => { lock (_payloadLock) _cached = null; };
     }
@@ -163,7 +166,7 @@ public sealed class LibraryPusher : IDisposable
         }
     }
 
-    private string Target => _config.ConnectionMode == Session.ConnectionMode.Internet
+    private string Target => _effectiveMode() == Session.ConnectionMode.Internet
         ? $"the Switch over UDP {Session.InternetSession.Port}"
         : $"{_config.ClientIp}:{_config.LibraryPort}";
 
@@ -173,7 +176,7 @@ public sealed class LibraryPusher : IDisposable
     {
         var (payload, hash) = GetPayload();
 
-        if (_config.ConnectionMode == Session.ConnectionMode.Internet)
+        if (_effectiveMode() == Session.ConnectionMode.Internet)
         {
             var session = _internetSession();
             if (session?.Peer is null) return false; // no Switch has said hello yet - nothing to push to
@@ -187,6 +190,9 @@ public sealed class LibraryPusher : IDisposable
             Logger.Log("LibraryPusher", $"sent library to the Switch over UDP: {payload.Length / 1024}KB, hash {hash:X16}");
             return true;
         }
+
+        // Auto mode with no Switch address yet: nothing to dial.
+        if (string.IsNullOrWhiteSpace(_config.ClientIp)) return false;
 
         var legacy = _legacySwitch && DateTime.UtcNow < _nextVersionCheckUtc;
         try

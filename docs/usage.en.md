@@ -4,13 +4,13 @@
 
 ## First connection
 
-1. Start SolarNX on the Switch. The console's IP address is shown at the bottom of the menu
-   (`IP Address: …`).
+1. Open SolarNX on the PC, then start SolarNX on the Switch. Both must be on the same network.
 
    ![Menu on the Switch](images/client/menu.jpg)
 
-2. On the PC, open SolarNX, enter that address in the **Client IP** field and click
-   **Start streaming**. The address is remembered.
+2. The Switch finds the PC by itself, and the **Client IP** field (the Switch's address) on the PC's
+   main screen is filled in automatically - there's nothing to type. Click **Start streaming**. The
+   address is remembered.
 
    ![SolarNX on the PC](images/app/home.png)
 
@@ -19,6 +19,37 @@
 
 The status under the button shows what's happening: off, waiting for the client (the PC is waiting
 for the Switch) or client connected, streaming, with the mode name.
+
+If the Switch doesn't find the PC (for example, the router isolates Wi-Fi clients, or it's a guest
+network), type the address into **Client IP** by hand: it's shown at the bottom of the Switch menu
+(`IP Address: …`). See also [PC not found on the network](troubleshooting.en.md#pc-not-found-on-the-network).
+
+The SolarNX installer adds a Windows Firewall rule for **private** networks. If Windows has your
+network marked as Public, the search may be blocked: mark the network Private, or allow SolarNX
+through the firewall.
+
+### Choosing the PC
+
+The Switch looks for PCs running SolarNX on its network (UDP port 19005). If there is only one, it's
+chosen automatically. If there are several, the main menu says "Several PCs on the network - press X
+to choose".
+
+To pick or change the PC: **X** → Settings → **PC**. The row shows the chosen PC; **A** opens the list
+of PCs on this network, with each one's name, mode and whether streaming is on.
+
+## Connection mode
+
+The mode is set on both sides:
+
+- **PC:** Settings → Connection → Mode: **Auto (recommended)**, Wi-Fi or Internet (experimental).
+- **Switch:** **X** → Settings → Mode: **Auto**, Wi-Fi or Internet. A change of mode on the Switch
+  takes effect after restarting the app.
+
+**Auto** is the default for new installs. At home the Switch finds the PC on the local network and
+streams over plain Wi-Fi, which is the fastest. Away from home it connects over the Internet by itself,
+through the rendezvous server (or to the PC's address). There's nothing to switch; the status line in
+the Switch menu shows which path is in use. Playing away from home needs the one-time setup described in
+[Playing over the internet](#playing-over-the-internet-experimental).
 
 ## Modes
 
@@ -97,7 +128,7 @@ The gear button on the SolarNX main screen.
 | Codec | H.265 (the default): a noticeably better picture at the same bitrate. H.264: if H.265 causes problems. If the selected encoder can't do H.265, the video goes in H.264; the line under the encoder shows it. Takes effect the next time the Switch connects |
 | Switch layout (A↔B, X↔Y) | swaps A/B and X/Y so the buttons match the labels on the Switch. The same setting can be changed on the Switch (see below); the last change wins |
 | Rumble on the Switch | the game's rumble on the Joy-Con or Pro Controller. On by default |
-| Traffic priority | video, audio and input are marked as urgent: a router with WMM lets them ahead of other traffic on Wi-Fi. On by default, Wi-Fi mode only. If things get worse, turn it off |
+| Traffic priority | video, audio and input are marked as urgent: a router with WMM lets them ahead of other traffic on Wi-Fi. On by default, works only while streaming over the local network (Wi-Fi). If things get worse, turn it off |
 | Check for updates | at start-up and once a day SolarNX looks at the list of releases on GitHub and shows on the main screen when a new version is out, and whether the Switch app needs updating too. Nothing is downloaded by itself. Check now works even with the check turned off |
 | Debug mode | statistics over the video on the Switch, and the debug menu (see below). Off by default |
 | NVENC preset and tuning | shown in debug mode, NVIDIA graphics cards only. Preset p1 is the fastest, p7 the best quality (p3 by default: keeps up with 60 frames per second even when a game loads the graphics card fully). Tuning: ll is low latency (default), ull even lower, hq quality. Applies at once, the picture freezes for about a second |
@@ -148,41 +179,42 @@ no input while the menu is open. B or the same combination closes it.
 In this mode the video goes with twice the redundancy (about 40% recovery packets instead of 20%):
 losses over the internet usually come in bursts. That makes the traffic about 15% bigger.
 
-Testing this mode from the same home network as the PC tells little: the traffic then loops through
-the router, and many home routers do that slowly and lose packets. At home use the Wi-Fi mode, and
-test the internet mode from, say, mobile data.
+Testing the internet connection from the same home network as the PC tells little: the traffic then
+loops through the router, and many home routers do that slowly and lose packets. At home the Auto mode
+uses Wi-Fi anyway; test the internet connection from, say, mobile data.
 
 > **Experimental feature.** Internet mode hasn't been tested on many networks and routers yet. The
 > regular Wi-Fi mode works as before and doesn't depend on this mode.
 
-In Internet mode the Switch connects to the PC over the internet on a single UDP port, **19010**.
-Everything goes through that one connection: input, video, audio and the library, and all of it is
-**encrypted**. Only a Switch paired with the PC once can connect. There is no NAT hole punching yet, so
-the port has to be forwarded on the router by hand.
+Over the internet the Switch connects to the PC on a single UDP port (**19010** on the PC). Everything
+goes through that one connection: input, video, audio and the library, and all of it is **encrypted**.
+Only a Switch paired with the PC once can connect.
 
-**Setup (once):**
-1. **PC:** Settings → Connection → Mode → **Internet
-   (experimental)**. On the router, forward **UDP port 19010** to this
-   PC. Turn streaming on; allow SolarNX through Windows Firewall if it asks.
-2. **Switch:** in the main menu press **X** to open the Settings screen. **Mode** → Internet,
-   **PC address**: the PC's public IP address or a domain (if the router uses a different port, add it
-   after a colon, `example.com:19010`). Restart SolarNX on the Switch: the mode is picked at startup.
-3. **Pairing.** On the PC: Settings → Connection → **Pair Switch…**; the
-   window waits 2 minutes for a request. On the Switch: X → **Pair with this PC**. Both screens show
-   the same 6-digit code. If the codes match, click **Codes match — pair** on the PC.
+**Setup (once), with your own [rendezvous server](server.en.md)** - the simplest way, no port
+forwarding:
+1. **PC:** Settings → Connection → Mode: **Auto (recommended)**. Enter the **Rendezvous server** and
+   **Server key**, then turn streaming on.
+2. **Pairing**, with the Switch on the same home network. On the PC: Settings → Connection →
+   **Pair Switch…**; the window waits 2 minutes for a request. On the Switch: X → **Pair with this PC**.
+   Both screens show the same 6-digit code. If the codes match, click **Codes match — pair** on the PC.
 
-From then on the Switch connects by itself. The bottom-right corner of the menu shows "X  Internet: …":
-"connected (encrypted)" (all good), "waiting for the PC" (the PC doesn't answer: check the address and
-the port forwarding), "not paired" (pairing needed).
+After pairing the PC sends the Switch the server, key and PC ID by itself (encrypted), so nothing has
+to be typed on the Switch. The fields for them are still there in the Switch settings, for setups where
+the Switch can't find the PC on the local network.
+
+**Without a server:** there is no NAT hole punching in this case, so forward **UDP port 19010** on the
+router to the PC, and on the Switch (X → Settings) enter the **PC address**: the PC's public IP address
+or a domain (if the router uses a different port, add it after a colon, `example.com:19010`). Then pair
+as in step 2. This also won't work if your provider gives you a shared address: use a server then.
+
+From then on, in Auto mode, the Switch connects by itself: over Wi-Fi at home, over the internet away
+from home. Over the internet the status line in the menu shows "connected (encrypted)" (all good),
+"waiting for the PC" (the PC doesn't answer: check the server, or the address and the port forwarding)
+or "not paired" (pairing needed).
 
 > Pair only if the codes match. Different codes mean someone is sitting between the Switch and the PC.
 > The paired Switches are listed in the same Connection card; Forget all removes every
 > pairing.
-
-Don't want to forward a port, or your provider gives you a shared address? Run your own rendezvous
-server: [Server for playing over the internet](server.en.md).
-
-To go back to Wi-Fi: choose «Wi-Fi» on the PC, Mode → Wi-Fi on the Switch, and restart the app.
 
 ## Stopping
 

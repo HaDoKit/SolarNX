@@ -13,17 +13,20 @@
 // sync over the library channel (see library.c). The host applies the swap itself; this side only
 // stores and shows the setting.
 //
-// Connection: Wi-Fi (default - the PC finds this console on the local network) or the experimental
-// Internet mode (this console dials the PC at pcAddress over UDP, see transport/transport.c). Internet
-// mode needs pairing once: it leaves a 32-byte pairing key and the PC's host id here, next to this
-// console's random device id. The mode is read at startup - a change applies after restarting the app.
+// Connection: Auto (default - both of the following run, and each session takes Wi-Fi when the PC is
+// on the local network, the Internet otherwise), Wi-Fi (the PC finds this console on the local network)
+// or the experimental Internet mode (this console dials the PC over UDP, see transport/transport.c).
+// The Internet needs pairing once: it leaves a 32-byte pairing key and the PC's host id here, next to
+// this console's random device id. The mode is read at startup - a change applies after restarting.
 
 #define SETTINGS_ADDRESS_MAX 128
 #define SETTINGS_HOST_ID_SIZE 8
+#define SETTINGS_PC_NAME_SIZE 32
 
 typedef enum {
     SettingsConnection_Wifi = 0,
     SettingsConnection_Internet = 1,
+    SettingsConnection_Auto = 2,
 } SettingsConnectionMode;
 
 // Interface language (see common/lang): Auto follows the console's language.
@@ -45,6 +48,8 @@ void settingsToggleButtonLayout(void);
 void settingsSyncButtonLayout(bool hostSwapAbxy, uint32_t hostRevision);
 
 SettingsConnectionMode settingsGetConnectionMode(void);
+// The mode the app started with - what is actually running, whatever the menu changed since.
+SettingsConnectionMode settingsGetStartupMode(void);
 void settingsSetConnectionMode(SettingsConnectionMode mode);
 
 // "host" or "host:port" (port defaults to the PC's Internet-mode port).
@@ -67,6 +72,11 @@ void settingsSetServerKey(const char *key);
 // The PC's id on the server: typed in before the first pairing, the paired PC's host id afterwards.
 void settingsGetPcId(char out[SETTINGS_HOST_ID_SIZE + 1]);
 void settingsSetPcId(const char *id);
+
+// The PC chosen on the local network (menu, or by itself when only one answers): its host id, empty if
+// none, and its name for the menu.
+void settingsGetLanPc(char id[SETTINGS_HOST_ID_SIZE + 1], char name[SETTINGS_PC_NAME_SIZE + 1]);
+void settingsSetLanPc(const char *id, const char *name);
 
 // Rumble from the PC's games on this console's controllers - X > Settings (default All). LargeOnly
 // drops the small (high-frequency) motor: games use it for the constant fine buzz - footsteps in

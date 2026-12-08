@@ -4,7 +4,8 @@ namespace SolarNX.Session;
 
 /// <summary>The connection to the Switch that drives the app's lifecycle - the Wi-Fi
 /// <see cref="SessionController"/> (TCP, the PC dials the Switch) or the experimental
-/// <see cref="InternetSession"/> (one UDP port, the Switch dials the PC).</summary>
+/// <see cref="InternetSession"/> (one UDP port, the Switch dials the PC), or both behind
+/// <see cref="AutoSession"/>.</summary>
 public interface ISessionController : IAsyncDisposable
 {
     /// <summary>The first input packet of a session - its AppTarget picks what to launch.</summary>

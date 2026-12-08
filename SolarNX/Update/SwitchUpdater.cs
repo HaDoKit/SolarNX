@@ -29,16 +29,18 @@ public sealed class SwitchUpdater : IDisposable
 
     private readonly Config _config;
     private readonly SwitchConsole _console;
+    private readonly Func<ConnectionMode> _effectiveMode;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private volatile bool _disposed;
     private string? _stagedTarget; // version currently staged on the Switch (already pushed, waiting for the app to close)
     private string? _stagedFrom;   // the Switch version that was running when it was staged
 
-    public SwitchUpdater(Config config, SwitchConsole console)
+    public SwitchUpdater(Config config, SwitchConsole console, Func<ConnectionMode> effectiveMode)
     {
         _config = config;
         _console = console;
+        _effectiveMode = effectiveMode;
     }
 
     /// <returns>True when the Switch was already up to date or was updated; false when there was
@@ -46,7 +48,7 @@ public sealed class SwitchUpdater : IDisposable
     public async Task<bool> TryUpdateAsync(CancellationToken ct = default)
     {
         if (_disposed) return false;
-        if (!_config.IsValid() || _config.ConnectionMode != ConnectionMode.Wifi) return false;
+        if (string.IsNullOrWhiteSpace(_config.ClientIp) || _effectiveMode() != ConnectionMode.Wifi) return false;
 
         var folder = Path.Combine(AppContext.BaseDirectory, UpdateFolder);
         var nroPath = Path.Combine(folder, NroFile);
@@ -141,14 +143,25 @@ public sealed class SwitchUpdater : IDisposable
     // The app is closed, so the TCP update channel (19004) is gone - apply a .new staged on the
     // console over its FTP server instead. Two renames keep the canonical name from ever being
     // missing for long, and a failed second rename rolls the previous build back. Best-effort:
-    // SwitchFtp never throws, and a missing/mismatched .new simply returns false.
+    // SwitchFtp never throws; a missing .new returns false, and a mismatched one is also deleted.
+    // Only called from TryUpdateAsync, under _gate.
     private async Task<bool> TryApplyOverFtpAsync(string localNroPath, CancellationToken ct)
     {
         var host = _config.ClientIp;
         if (!await SwitchFtp.FileExistsAsync(host, RemoteNew, ct)) return false; // nothing staged on the Switch
         var staged = await SwitchFtp.SizeAsync(host, RemoteNew, ct);
         long local = new FileInfo(localNroPath).Length;
-        if (staged <= 0 || staged != local) { Logger.Log("SwitchUpdater", $"staged update on the Switch is {staged} bytes, expected {local} - skipped"); return false; }
+        if (staged < 0) return false; // SIZE failed - says nothing about the file, so leave it
+        if (staged != local)
+        {
+            // A partial upload never completes by itself - seen live, it was "skipped" forever.
+            // Forgetting what was staged lets the next run with the app open push it again.
+            Logger.Log("SwitchUpdater", $"stale/partial staged update on the Switch ({staged} bytes, expected {local}) - deleting it");
+            await SwitchFtp.DeleteAsync(host, RemoteNew, ct);
+            _stagedTarget = null;
+            _stagedFrom = null;
+            return false;
+        }
         // Keep the previous build as .old; two renames so the canonical name is never missing for long.
         await SwitchFtp.DeleteAsync(host, RemoteOld, ct);
         await SwitchFtp.RenameAsync(host, RemoteNro, RemoteOld, ct);

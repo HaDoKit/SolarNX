@@ -42,6 +42,102 @@ static size_t s_ringLen = 0;
 static int s_nxlinkFd = -1;
 #endif
 
+// The PC-bound copy (see logger.h). Its own mutex: the sender must never wait on an SD card flush.
+#define UPLOAD_RING_SIZE (64 * 1024)
+#define PREVIOUS_TAIL_SIZE (16 * 1024)
+static Mutex s_uploadMutex;
+static char s_upload[UPLOAD_RING_SIZE];
+static size_t s_uploadHead = 0; // oldest byte
+static size_t s_uploadLen = 0;
+static size_t s_uploadDropped = 0;
+static __thread bool s_uploadSuppressed = false;
+
+static void uploadAppend(const char *s, size_t n)
+{
+    if (s_uploadSuppressed)
+        return;
+    mutexLock(&s_uploadMutex);
+    for (size_t i = 0; i < n; i++)
+    {
+        s_upload[(s_uploadHead + s_uploadLen) % UPLOAD_RING_SIZE] = s[i];
+        if (s_uploadLen < UPLOAD_RING_SIZE)
+            s_uploadLen++;
+        else
+        {
+            s_uploadHead = (s_uploadHead + 1) % UPLOAD_RING_SIZE;
+            s_uploadDropped++;
+        }
+    }
+    mutexUnlock(&s_uploadMutex);
+}
+
+size_t logUploadPending(void)
+{
+    mutexLock(&s_uploadMutex);
+    size_t pending = s_uploadLen;
+    mutexUnlock(&s_uploadMutex);
+    return pending;
+}
+
+size_t logTakeUpload(char *out, size_t outCap)
+{
+    size_t n = 0;
+    mutexLock(&s_uploadMutex);
+    if (s_uploadDropped > 0)
+    {
+        n = (size_t)snprintf(out, outCap, "\n[log: %zu bytes dropped]\n", s_uploadDropped);
+        s_uploadDropped = 0;
+    }
+    while (n < outCap && s_uploadLen > 0)
+    {
+        out[n++] = s_upload[s_uploadHead];
+        s_uploadHead = (s_uploadHead + 1) % UPLOAD_RING_SIZE;
+        s_uploadLen--;
+    }
+    mutexUnlock(&s_uploadMutex);
+    return n;
+}
+
+void logUploadSuppress(bool on)
+{
+    s_uploadSuppressed = on;
+}
+
+// Queues the end of the log as the last run left it, so a crash shows up on the PC. Before
+// openLogFile(): FatFs refuses to read a file that is already open for writing.
+static void queuePreviousTail(void)
+{
+    FILE *file = fopen(LOG_PATH, "rb");
+    if (file == NULL)
+        return;
+
+    static char tail[PREVIOUS_TAIL_SIZE];
+    size_t n = 0, start = 0;
+    if (fseek(file, 0, SEEK_END) == 0)
+    {
+        long size = ftell(file);
+        long from = size > PREVIOUS_TAIL_SIZE ? size - PREVIOUS_TAIL_SIZE : 0;
+        if (size > 0 && fseek(file, from, SEEK_SET) == 0)
+            n = fread(tail, 1, sizeof(tail), file);
+        if (from > 0) // starts mid-line
+        {
+            while (start < n && tail[start] != '\n')
+                start++;
+            if (start < n)
+                start++;
+        }
+    }
+    fclose(file);
+    if (n <= start)
+        return;
+
+    static const char head[] = "--- previous session tail ---\n";
+    static const char foot[] = "\n--- end of previous session tail ---\n";
+    uploadAppend(head, sizeof(head) - 1);
+    uploadAppend(tail + start, n - start);
+    uploadAppend(foot, sizeof(foot) - 1);
+}
+
 // Opens the on-SD log for append and writes the session header. sdmc is mounted by the libnx
 // runtime before main(), so it is already usable here - logInit() runs from initNetwork(), which
 // is after settingsInit() has already read sdmc:/switch/SolarNX/settings.cfg. mkdir() is a
@@ -59,8 +155,11 @@ static void openLogFile(void)
     if (localtime_r(&now, &tm) != NULL)
         strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
 
-    fprintf(s_logFile, "=== SolarNX client log, session start, %s, version %s, protocol %d.%d ===\n",
-            stamp, SOLARNX_VERSION, SOLARNX_PROTOCOL_MAJOR, SOLARNX_PROTOCOL_MINOR);
+    char header[160];
+    snprintf(header, sizeof(header), "=== SolarNX client log, session start, %s, version %s, protocol %d.%d ===\n",
+             stamp, SOLARNX_VERSION, SOLARNX_PROTOCOL_MAJOR, SOLARNX_PROTOCOL_MINOR);
+    uploadAppend(header, strlen(header));
+    fputs(header, s_logFile);
     fflush(s_logFile);
 }
 
@@ -69,6 +168,7 @@ bool logInit(void)
     mutexInit(&s_logMutex);
 
     // File log first, so even the nxlink connection line below lands on the SD card too.
+    queuePreviousTail();
     openLogFile();
 
 #ifdef DEBUG
@@ -156,6 +256,10 @@ void logWrite(const char *category, const char *fmt, ...)
     if (pn > 0) ringAppend(prefix, (size_t)pn < sizeof(prefix) ? (size_t)pn : sizeof(prefix) - 1);
     ringAppend(line, strlen(line));
     ringAppend("\n", 1);
+
+    if (pn > 0) uploadAppend(prefix, (size_t)pn < sizeof(prefix) ? (size_t)pn : sizeof(prefix) - 1);
+    uploadAppend(line, strlen(line));
+    uploadAppend("\n", 1);
 
     // Mirror the same line to the SD file, if open. fflush() after every line so it is readable
     // over FTP immediately; the existing per-call mutex serializes writers, so no extra throttle

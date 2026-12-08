@@ -2,6 +2,16 @@
 
 # Troubleshooting
 
+## PC not found on the network
+
+- Are the PC and the Switch on the same network?
+- Guest Wi-Fi and the router's "client isolation" mode stop devices from seeing each other.
+- Check Windows Firewall: the SolarNX installer allows it on **private** networks only. If your network
+  is marked Public, mark it Private or allow SolarNX through the firewall.
+- Is SolarNX running on the PC?
+- If the search still fails, type the Switch's address (shown at the bottom of the SolarNX menu on the
+  Switch) into the **Client IP** field on the PC.
+
 ## No connection
 
 - Check that the **Client IP** field contains the address shown at the bottom of the
@@ -14,11 +24,11 @@
 
 ## Internet mode doesn't connect (experimental)
 
-- The "X  Internet: …" line in the Switch menu tells why: "PC address not found", "waiting for the
+- The status line in the Switch menu tells why: "PC address not found", "waiting for the
   PC" (the PC doesn't answer), "not paired" (the Switch isn't paired with this PC, or the PC forgot it),
   "pairing - open it on the PC first" (open **Pair Switch…** on the PC).
-- Check that **UDP** port 19010 (not TCP) is forwarded on the PC's router and that Windows Firewall lets
-  SolarNX through.
+- Without a rendezvous server, check that **UDP** port 19010 (not TCP) is forwarded on the PC's router.
+  In any setup, Windows Firewall must let SolarNX through.
 - The mode on the Switch takes effect after restarting the app.
 - If your provider gives you a shared address (CGNAT), port forwarding won't help - use your own
   [rendezvous server](server.en.md) with relaying.

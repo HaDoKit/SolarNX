@@ -28,6 +28,15 @@ void logExit(void);
 // Returns the byte count (0 when the ring is empty). Thread-safe; never touches the SD file.
 size_t logReadTail(char *out, size_t outCap, unsigned maxLines);
 
+// Forwarding to the PC: every log line (and, from logInit, the previous session's tail) also goes into
+// a 64KB buffer, which network.c's HID thread drains while a session is up. The oldest bytes are
+// dropped on overflow, and the next chunk says how many.
+size_t logUploadPending(void);
+// Moves up to outCap bytes (outCap >= 64) of the buffer into out. Lines may be split.
+size_t logTakeUpload(char *out, size_t outCap);
+// While on, this thread's log lines stay out of the buffer - for the sender, so it can't feed itself.
+void logUploadSuppress(bool on);
+
 // Routes FFmpeg's own internal logging (av_log) through logWrite()'s mutex instead of FFmpeg's
 // own independent, unrelated logging lock. Call once from any thread that's about to use
 // libavformat/libavcodec (audio.c and video.c both do) - idempotent, safe to call from both.

@@ -91,8 +91,13 @@ typedef struct {
 // Brings up the BSD socket service and opens+binds+listens the HID TCP socket on
 // 0.0.0.0:SOLARNX_HID_PORT. Call once at startup, before networkAcceptHid().
 bool networkInit(void);
+// After a failed networkInit(): the step that failed, for the log.
+const char *networkInitError(void);
 
-// Blocks until the PC dials in (mirrors the host's SessionController, which connects out to
+// Auto mode: waits for whichever comes first, a PC dialing in over Wi-Fi or transport.c being
+// connected, and the calls below then follow that path until networkCloseHidClient().
+//
+// Wi-Fi: blocks until the PC dials in (mirrors the host's SessionController, which connects out to
 // ClientIp:HidPort and treats the connection as the whole session's lifetime), then blocks again
 // reading the SOLARNX_SESSION_CONFIG_SIZE-byte SessionConfig the host sends immediately after
 // connecting (see networkWaitForSessionConfig). Only one HID client is handled at a time; a second
@@ -133,6 +138,14 @@ bool networkWaitForHost(uint64_t timeoutNs);
 // Closes the current HID client socket (if any) without tearing down the listen socket, so the
 // caller can go back to networkAcceptHid() for the next PC connection.
 void networkCloseHidClient(void);
+
+// True while a Wi-Fi HID session is up. Any thread.
+bool networkHidConnected(void);
+
+// The current (or, between sessions, the last) session goes over the Internet transport. Any thread.
+bool networkSessionIsInternet(void);
+// An Internet HID session is up right now. Any thread.
+bool networkInternetSessionActive(void);
 
 // Tears down the listen socket, any accepted client socket, and the BSD socket service. Call
 // once at shutdown.

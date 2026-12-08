@@ -8,6 +8,7 @@
 #include "videowire.h"
 #include "../common/rs/rs.h"
 #include "../common/logger/logger.h"
+#include "../control/control.h"
 
 // 1080p keyframes are ~200KB-1MB, 4K ~2-4MB. The old 8MB cap only allowed an oversized/corrupt
 // size field to make startFrame() grow the slot buffer far past anything a real frame needs.
@@ -24,6 +25,7 @@
 // reassemblyReset() shrinks an idle slot back to this once it has grown past the threshold above.
 #define SLOT_BUFFER_TARGET (1u * 1024u * 1024u)
 #define SLOT_BUFFER_SHRINK_THRESHOLD (2u * 1024u * 1024u)
+#define KEYFRAME_REQUEST_INTERVAL_NS 150000000ULL
 
 typedef struct {
     int first;       // index of the block's first data shard in the frame
@@ -68,6 +70,8 @@ static uint32_t s_expected;
 static int32_t s_window = 2;
 
 static bool s_needKeyframe = true;
+static bool s_intraRefresh = false; // the stream's latest datagram said so
+static uint64_t s_lastKeyframeRequestTick = 0;
 static ReassemblyStats s_stats;
 
 // Bumped on every (re)start of the stream so the decode thread can tell that the encoder was
@@ -92,6 +96,17 @@ static bool rejectLogAllowed(void)
 static uint32_t s_lostNumbers[LOST_HISTORY];
 static bool s_lostValid[LOST_HISTORY];
 static int s_lostNext = 0;
+
+// Holds the picture until the next keyframe and tells the PC (rate-limited).
+static void waitForKeyframe(void)
+{
+    s_needKeyframe = true;
+    uint64_t now = armGetSystemTick();
+    if (armTicksToNs(now - s_lastKeyframeRequestTick) < KEYFRAME_REQUEST_INTERVAL_NS)
+        return;
+    s_lastKeyframeRequestTick = now;
+    controlQueueClientMessage(ClientMessage_KeyframeRequest, NULL, 0);
+}
 
 static inline uint32_t readU32(const uint8_t *p)
 {
@@ -152,6 +167,7 @@ void reassemblyReset(bool reorderWindow)
     s_b->active = false;
     s_haveExpected = false;
     s_needKeyframe = true;
+    s_intraRefresh = false;
     s_generation++;
     shrinkIdleSlot(s_a);
     shrinkIdleSlot(s_b);
@@ -159,7 +175,7 @@ void reassemblyReset(bool reorderWindow)
 
 void reassemblyRequestKeyframe(void)
 {
-    s_needKeyframe = true;
+    waitForKeyframe();
 }
 
 uint32_t reassemblyGeneration(void)
@@ -246,7 +262,8 @@ static void giveUpExpected(void)
     if (!(s_a->active && s_a->delivered))
     {
         s_stats.framesLost++;
-        s_needKeyframe = true;
+        if (!s_intraRefresh)
+            waitForKeyframe();
         s_lostNumbers[s_lostNext] = s_expected;
         s_lostValid[s_lostNext] = true;
         s_lostNext = (s_lostNext + 1) % LOST_HISTORY;
@@ -368,6 +385,7 @@ bool reassemblyPush(const uint8_t *datagram, size_t length, ReassembledFrame *ou
     uint32_t size = readU32(datagram + 12);
     const uint8_t *payload = datagram + VIDEO_WIRE_HEADER_SIZE;
 
+    s_intraRefresh = (datagram[2] & VIDEO_WIRE_FLAG_INTRA_REFRESH) != 0;
     Frame *f = slotFor(number, size, blockCount, keyframe, hevc);
     if (f == NULL)
         return false;
@@ -452,8 +470,8 @@ bool reassemblyTick(ReassembledFrame *out)
         return false;
 
     giveUpExpected();
-    // giveUpExpected() marks the loss (which sets need-keyframe): a complete frame that is not a
-    // keyframe is still dropped by deliver(), exactly as after any other loss - but the window has
-    // moved on, so the next keyframe is no longer stuck behind the incomplete frame.
+    // giveUpExpected() marks the loss (which sets need-keyframe, unless intra refresh): a complete
+    // frame that is not a keyframe is then dropped by deliver(), exactly as after any other loss - but
+    // the window has moved on, so the next keyframe is no longer stuck behind the incomplete frame.
     return reassemblyNext(out);
 }

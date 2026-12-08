@@ -11,13 +11,15 @@
 // - Major: bumped by a change the other side can't live with. Different majors don't stream; both
 //   sides say which one to update.
 // - Minor: bumped by an addition an older peer can ignore; the newer side then doesn't use it.
-// 1.0 is what 0.2.4 speaks without saying so; 1.1 added the version exchange and control messages.
+// 1.0 is what 0.2.4 speaks without saying so; 1.1 added the version exchange and control messages;
+// 1.2 added the on-screen keyboard.
 //
 // Control messages ride the session's own channel:
 //   Wi-Fi, PC -> here:   after the 28-byte SessionConfig on the HID TCP connection, frames of
 //                        u16 length (type + payload), u8 type, payload (network.c reads them).
 //   Wi-Fi, here -> PC:   8x0xFE marker, u16 length, u8 type, payload - between HID packets.
 //   Internet:            sealed types 21 (PC -> here) / 22 (here -> PC), u8 type + payload.
+//                        The forwarded client log has its own sealed type, 24.
 // Each side opens with Hello; nothing else is sent before the peer's Hello arrived.
 
 #ifndef SOLARNX_PROTOCOL_MAJOR
@@ -34,6 +36,8 @@ typedef enum {
     HostMessage_Options = 3, // 4 bytes: u8 flags (CONTROL_OPTION_*), u8[3] zero
     HostMessage_DebugInfo = 4, // debug mode: what the overlay and the debug menu show (ControlDebugInfo)
     HostMessage_Pong = 5,      // debug mode: the 8 bytes of our Ping, echoed
+    HostMessage_KeyboardShow = 6, // keyboard: the PC found a text field - u8 flags (bit0 manual), rest ignored
+    HostMessage_KeyboardHide = 7, // keyboard: close the overlay (field lost focus, session end, or the user closed it)
 } HostMessage;
 
 #define CONTROL_OPTION_TRAFFIC_PRIORITY 0x01 // mark this side's input packets DSCP EF (network.c)
@@ -43,7 +47,27 @@ typedef enum {
     ClientMessage_Hello = 1, // CONTROL_VERSION_WIRE_SIZE bytes: this side's protocol and app version
     ClientMessage_Ping = 2,  // debug mode: u64 armGetSystemTick() - the PC echoes it in a Pong
     ClientMessage_SetSetting = 3, // debug menu: u8 DebugSetting, u8[3] zero, i32 value
+    ClientMessage_KeyboardKey = 4,    // keyboard: u8 kind, u8 zero, u16 code (LE) - KeyboardKey
+    ClientMessage_KeyboardToggle = 5, // keyboard: the manual chord - the PC toggles the overlay
+    ClientMessage_KeyboardClose = 6,  // keyboard: the user closed the overlay with its close key
+    ClientMessage_KeyframeRequest = 7, // video: holding the picture until a keyframe (empty)
+    ClientMessage_Log = 8, // Wi-Fi: u32 chunk seq, log bytes (Internet uses sealed type 24 instead)
 } ClientMessage;
+
+// The keys of ClientMessage_KeyboardKey - mirrors SolarNX ControlWire.KeyboardKeyKind.
+typedef enum {
+    KeyboardKey_Char = 0,      // code = UTF-16 code unit
+    KeyboardKey_Backspace = 1,
+    KeyboardKey_Enter = 2,
+    KeyboardKey_Left = 3,
+    KeyboardKey_Right = 4,
+    KeyboardKey_Up = 5,
+    KeyboardKey_Down = 6,
+    KeyboardKey_Home = 7,
+    KeyboardKey_End = 8,
+    KeyboardKey_Tab = 9,
+    KeyboardKey_Escape = 10,
+} KeyboardKey;
 
 // What the debug menu can change on the PC - mirrors SolarNX ControlWire.DebugSetting.
 typedef enum {
@@ -144,6 +168,15 @@ uint32_t controlRttUs(void); // smoothed round trip to the PC and back, 0 = not 
 uint32_t controlRumbleStats(uint8_t levels[8]);
 // Debug menu: asks the PC to change a setting.
 void controlSendSetting(uint8_t setting, int32_t value);
+// The PC asked for the on-screen keyboard (protocol 1.2). Any thread.
+bool controlKeyboardOpen(void);
+// The PC speaks protocol >= 1.2 (the overlay can be opened/toggled).
+bool controlKeyboardSupported(void);
+// Queues one key press for the PC (see KeyboardKey).
+void controlSendKey(uint8_t kind, uint16_t code);
+// Queues the manual-chord toggle / the user's close.
+void controlSendKeyboardToggle(void);
+void controlSendKeyboardClose(void);
 // A message from the PC (network.c for Wi-Fi, transport.c for Internet). Any thread.
 void controlHandleHostMessage(uint8_t type, const uint8_t *payload, size_t length);
 

@@ -86,7 +86,14 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; Lets the Switch's LAN discovery probe (and Internet mode) reach the app on private networks.
+; Deleted first: netsh happily adds a second rule with the same name on every reinstall.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""SolarNX"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""SolarNX"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""SolarNX"""; Flags: runhidden; RunOnceId: "SolarNXFirewall"
 
 [Code]
 // Audio capture no longer needs a driver at all (see AudioCaptureSender - native WASAPI loopback),

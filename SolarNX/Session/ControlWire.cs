@@ -3,9 +3,9 @@ using System.Buffers.Binary;
 namespace SolarNX.Session;
 
 /// <summary>
-/// Control messages during a session, both directions (protocol 1.1, see
-/// <see cref="ProtocolVersion"/>). Mirrored by hand in Client/control/control.h - change both sides
-/// together.
+/// Control messages during a session, both directions (control messages 1.1, the on-screen keyboard
+/// 1.2, see <see cref="ProtocolVersion"/>). Mirrored by hand in Client/control/control.h - change
+/// both sides together.
 ///
 /// Carried on the session's own channel so they share its fate and ordering:
 ///   Wi-Fi, PC → Switch:   after the 28-byte SessionConfig on the HID TCP connection, frames of
@@ -55,6 +55,14 @@ public static class ControlWire
 
         /// <summary>Debug mode only: the 8 bytes of a <see cref="ClientMessage.Ping"/>, echoed back.</summary>
         Pong = 5,
+
+        /// <summary>Keyboard: a text field on the PC needs input. 4 bytes: u8 flags (bit 0 = opened by the
+        /// Switch's manual chord, 0 = detected automatically), u8[3] zero. The Switch opens its overlay.</summary>
+        KeyboardShow = 6,
+
+        /// <summary>Keyboard: close the Switch's overlay (the field lost focus, the PC ended the session,
+        /// or the user pressed its close key). Empty payload.</summary>
+        KeyboardHide = 7,
     }
 
     [Flags]
@@ -79,6 +87,22 @@ public static class ControlWire
         NvencTune = 7,        // index into EncoderSelection.NvencTunes
         TrafficPriority = 8,  // 0/1
         AdaptivePreset = 9,   // from a 0.2.5 Switch only - ignored (the adaptive preset is gone)
+    }
+
+    /// <summary>The keyboard keys of <see cref="ClientMessage.KeyboardKey"/>.</summary>
+    public enum KeyboardKeyKind : byte
+    {
+        Char = 0,       // code = UTF-16 code unit
+        Backspace = 1,
+        Enter = 2,
+        Left = 3,
+        Right = 4,
+        Up = 5,
+        Down = 6,
+        Home = 7,
+        End = 8,
+        Tab = 9,
+        Escape = 10,
     }
 
     /// <summary>The fixed resolutions of the PC settings, in order - mirrored by the Switch's menu.</summary>
@@ -110,6 +134,27 @@ public static class ControlWire
         /// it as if changed in its settings, restarts the encoder when streaming, and answers with a
         /// fresh <see cref="HostMessage.DebugInfo"/>.</summary>
         SetSetting = 3,
+
+        /// <summary>Keyboard: one key press. 4 bytes: u8 kind (KeyboardKeyKind), u8 zero, u16 code
+        /// (little-endian; a UTF-16 code unit for Char, 0 otherwise).</summary>
+        KeyboardKey = 4,
+
+        /// <summary>Keyboard: the user pressed the manual chord - the PC toggles the overlay and answers
+        /// with KeyboardShow/KeyboardHide. Empty payload.</summary>
+        KeyboardToggle = 5,
+
+        /// <summary>Keyboard: the user closed the overlay with its close key. The PC hides it and does not
+        /// auto-show it again until the text field changes. Empty payload.</summary>
+        KeyboardClose = 6,
+
+        /// <summary>Video: the Switch holds the picture until a keyframe (a lost frame or a decoder error),
+        /// at most one per 150ms. Empty payload. Only logged: ffmpeg can't be made to emit an IDR at
+        /// runtime.</summary>
+        KeyframeRequest = 7,
+
+        /// <summary>The Switch's client log: u32 chunk sequence, then UTF-8 bytes (lines may be split),
+        /// at most 1000 bytes in all. On Internet it arrives as <see cref="InternetWire.Type.ClientLog"/>.</summary>
+        Log = 8,
     }
 
     /// <summary>A PC → Switch frame for the TCP stream: u16 length, u8 type, payload.</summary>

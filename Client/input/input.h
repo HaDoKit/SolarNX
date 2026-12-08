@@ -38,6 +38,12 @@ bool inputDebugMenuOpen(void);
 void inputCloseDebugMenu(void);              // any thread (the menu's own B)
 uint64_t inputTakeDebugMenuButtons(void);    // HidNpadButton bits newly pressed since the last call
 
+// The on-screen keyboard (control.h) owns the controller while it is open: the PC gets a
+// controller at rest, and the overlay consumes the presses/touches instead.
+void inputTakeKeyboardInput(uint64_t *down, uint64_t *held); // newly pressed since the last call, and held buttons
+bool inputTakeKeyboardTouch(uint32_t *x, uint32_t *y);       // true once per new touch-down (1280x720 coords)
+void inputTakeKeyboardStick(int32_t *x, int32_t *y);         // last raw left stick while open (0 when closed)
+
 // What each player holds, for the debug overlay: "1: Pro Controller, 2: Joy-Con (L+R)". Any thread.
 void inputDescribeControllers(char *out, size_t size);
 

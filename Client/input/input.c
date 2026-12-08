@@ -136,6 +136,17 @@ static bool s_holdUntilReleased = false;
 static atomic_ullong s_playerStyle[INPUT_MAX_CONTROLLERS]; // padGetStyleSet, 0 = not connected
 static atomic_uint s_playerAttributes[INPUT_MAX_CONTROLLERS];
 
+// On-screen keyboard (control.h): while the PC's overlay is open the controller is captured here -
+// the PC gets a controller at rest and the overlay reads the presses/touches instead.
+static atomic_uint_fast64_t s_keyboardDown;   // newly pressed while open
+static atomic_uint_fast64_t s_keyboardHeld;   // held while open
+static atomic_uint_least32_t s_keyboardTouchX, s_keyboardTouchY;
+static atomic_bool s_keyboardTouchEdge;
+static atomic_int_least32_t s_keyboardStickX, s_keyboardStickY;
+static uint64_t s_keyboardPrevButtons;        // input thread only
+static bool s_keyboardTouchWasDown;           // input thread only
+static bool s_keyboardChordLatched;           // input thread only
+
 // The host turns Minus + Plus into Guide/PS (its GuideButtonChord) the moment it sees both. In debug
 // mode they are held back here for a moment, and not sent at all while ZL + ZR are held, so the
 // debug chord never reaches the host as a Guide press. A quick tap still goes through, a little late.
@@ -192,6 +203,25 @@ void inputCloseDebugMenu(void)
 uint64_t inputTakeDebugMenuButtons(void)
 {
     return atomic_exchange(&s_debugMenuDown, 0);
+}
+
+void inputTakeKeyboardInput(uint64_t *down, uint64_t *held)
+{
+    *down = atomic_exchange(&s_keyboardDown, 0);
+    *held = atomic_load(&s_keyboardHeld);
+}
+
+bool inputTakeKeyboardTouch(uint32_t *x, uint32_t *y)
+{
+    *x = atomic_load(&s_keyboardTouchX);
+    *y = atomic_load(&s_keyboardTouchY);
+    return atomic_exchange(&s_keyboardTouchEdge, false);
+}
+
+void inputTakeKeyboardStick(int32_t *x, int32_t *y)
+{
+    *x = atomic_load(&s_keyboardStickX);
+    *y = atomic_load(&s_keyboardStickY);
 }
 
 void inputDescribeControllers(char *out, size_t size)
@@ -656,6 +686,42 @@ void inputRead(SolarNxHidPacket *pkt)
     if (s_holdUntilReleased && allButtons == 0)
         s_holdUntilReleased = false;
 
+    // On-screen keyboard (protocol 1.2): L + R + Plus toggles it once per press; while it is open
+    // the overlay owns the controller and the PC gets a controller at rest. The debug menu has
+    // priority - keyboardOpen is false while it is open.
+    const u64 kChord = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus;
+    bool keyboardChord = (allButtons & kChord) == kChord;
+    if (keyboardChord && !s_keyboardChordLatched && controlKeyboardSupported())
+        controlSendKeyboardToggle();
+    s_keyboardChordLatched = keyboardChord;
+    bool keyboardOpen = controlKeyboardOpen() && !atomic_load(&s_debugMenuOpen);
+    if (keyboardChord)
+        allButtons &= ~kChord; // the chord is never delivered to the game
+    if (keyboardOpen)
+    {
+        uint64_t fresh = allButtons & ~s_keyboardPrevButtons;
+        atomic_fetch_or(&s_keyboardDown, fresh);
+        atomic_store(&s_keyboardHeld, allButtons);
+        // raw left stick before it is zeroed below
+        atomic_store(&s_keyboardStickX, pkt->controllers[0].lJoyX);
+        atomic_store(&s_keyboardStickY, pkt->controllers[0].lJoyY);
+        for (int i = 0; i < INPUT_MAX_CONTROLLERS; i++)
+        {
+            pkt->controllers[i].heldKeys = 0;
+            pkt->controllers[i].lJoyX = pkt->controllers[i].lJoyY = 0;
+            pkt->controllers[i].rJoyX = pkt->controllers[i].rJoyY = 0;
+        }
+        minusHeldAlone = false;
+    }
+    else
+    {
+        atomic_store(&s_keyboardDown, 0);
+        atomic_store(&s_keyboardHeld, 0);
+        atomic_store(&s_keyboardStickX, 0);
+        atomic_store(&s_keyboardStickY, 0);
+    }
+    s_keyboardPrevButtons = allButtons;
+
     if (menuOpen || s_holdUntilReleased)
     {
         // The menu has the controller: presses go to it, the PC gets a controller at rest.
@@ -675,18 +741,26 @@ void inputRead(SolarNxHidPacket *pkt)
     applyRumble();
 
     HidTouchScreenState touch = {0};
-    if (hidGetTouchScreenStates(&touch, 1) && touch.count > 0)
+    // The Switch's touch digitizer is natively 1280x720 (matches the console's screen resolution),
+    // which already matches what the host expects - see
+    // .claude/skills/solarnx-pc-architect/references/switch-protocol.md: "Touch coordinates
+    // arrive pre-normalized to a 1280x720 reference frame". No rescale needed.
+    bool touchDown = hidGetTouchScreenStates(&touch, 1) && touch.count > 0;
+    if (touchDown && !s_keyboardTouchWasDown && controlKeyboardOpen())
     {
-        // The Switch's touch digitizer is natively 1280x720 (matches the console's screen
-        // resolution), which already matches what the host expects - see
-        // .claude/skills/solarnx-pc-architect/references/switch-protocol.md: "Touch coordinates
-        // arrive pre-normalized to a 1280x720 reference frame". No rescale needed.
+        atomic_store(&s_keyboardTouchX, touch.touches[0].x);
+        atomic_store(&s_keyboardTouchY, touch.touches[0].y);
+        atomic_store(&s_keyboardTouchEdge, true);
+    }
+    s_keyboardTouchWasDown = touchDown;
+    if (touchDown)
+    {
         pkt->touchX1 = touch.touches[0].x;
         pkt->touchY1 = touch.touches[0].y;
     }
-    // While the debug menu owns the controller the PC must get no input - that already zeroes the
-    // pads/sticks above, but touch was still leaking through to the host. Clear it here too.
-    if (menuOpen)
+    // While the debug menu or the on-screen keyboard owns the controller the PC must get no input -
+    // that already zeroes the pads/sticks above, but touch was still leaking through to the host.
+    if (menuOpen || controlKeyboardOpen())
     {
         pkt->touchX1 = 0;
         pkt->touchY1 = 0;

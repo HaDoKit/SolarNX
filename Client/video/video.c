@@ -24,6 +24,7 @@
 #include "reassembly.h"
 #include "videowire.h"
 #include "overlay.h"
+#include "keyboard.h"
 
 // Hardware H264 decode via NVTEGRA (the Tegra X1's NVDEC engine), through libavcodec's standard
 // hwaccel API - devkitPro's ffmpeg portlib is built with --enable-nvtegra (confirmed directly in
@@ -321,6 +322,7 @@ static bool renderFrame(const AVFrame *swFrame, u64 firstDatagramTick)
 
     SDL_RenderClear(s_renderer);
     SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+    keyboardDraw(s_renderer, swFrame);
     overlayDraw(s_renderer); // debug mode only
     SDL_RenderPresent(s_renderer); // blocks until vblank (PRESENTVSYNC) - fine here, see decodeThreadFunc
     atomic_fetch_add(&s_framesPresented, 1); // remote STATS fps (videoGetFpsForRemote)
@@ -395,6 +397,7 @@ static atomic_bool s_decodeStop = false;
 typedef struct
 {
     int socket;
+    bool internet; // the path the reassembly window was set up for at the start
 } DecodeJob;
 
 static atomic_uint s_framesDecoded = 0;
@@ -556,6 +559,28 @@ static AVCodecContext *reopenDecoder(AVCodecContext *oldCtx, enum AVCodecID code
     return openDecoder(codecId);
 }
 
+// Whether a new stream's first keyframe has the size the decoder already runs at (read from its SPS
+// before decoding). False when it can't be told.
+static bool sameSizeAsDecoder(const AVCodecContext *codecCtx, const ReassembledFrame *assembled)
+{
+    AVCodecParserContext *parser = av_parser_init(codecCtx->codec_id);
+    AVCodecContext *scratch = avcodec_alloc_context3(avcodec_find_decoder(codecCtx->codec_id));
+    bool same = false;
+    if (parser != NULL && scratch != NULL)
+    {
+        uint8_t *out = NULL;
+        int outSize = 0;
+        parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        av_parser_parse2(parser, scratch, &out, &outSize, assembled->data, (int)assembled->size,
+            AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+        same = parser->width > 0 && parser->width == codecCtx->width && parser->height == codecCtx->height;
+    }
+    if (parser != NULL)
+        av_parser_close(parser);
+    avcodec_free_context(&scratch);
+    return same;
+}
+
 static void decodeThreadFunc(void *arg)
 {
     const DecodeJob *job = (const DecodeJob *)arg;
@@ -576,6 +601,7 @@ static void decodeThreadFunc(void *arg)
     s_consecutiveWatchdogStrikes = 0;
     s_decoderReopenNeeded = false;
     uint32_t decoderGeneration = reassemblyGeneration();
+    bool internet = job->internet; // the path the reassembly window is set up for
 
     u64 windowStart = armGetSystemTick();
     u64 windowBytes = 0;
@@ -621,6 +647,12 @@ static void decodeThreadFunc(void *arg)
             else
             {
                 s_lastDatagramTick = armGetSystemTick(); // data is flowing - for the watchdog
+                // Auto mode: the next session may use the other path while this stream stays open.
+                if (networkSessionIsInternet() != internet)
+                {
+                    internet = !internet;
+                    reassemblyReset(internet);
+                }
                 have = reassemblyPush(datagram, (size_t)length, &assembled);
             }
 
@@ -652,16 +684,21 @@ static void decodeThreadFunc(void *arg)
                 }
                 else if (decoderGeneration != generation && assembled.keyframe)
                 {
-                    // dock/undock restarts the encoder at a new resolution; NVTEGRA may not
-                    // survive a size change inside one context, so start fresh on the first
-                    // keyframe of the new stream (reassembly bumps the generation on reset or a
-                    // detected stream restart).
-                    avcodec_free_context(&codecCtx);
-                    codecCtx = openDecoder(codecId);
-                    decoderGeneration = reassemblyGeneration();
-                    noDecoder = codecCtx == NULL;
-                    if (noDecoder)
-                        break;
+                    // The first keyframe of a new stream (reassembly bumps the generation on reset
+                    // or a detected encoder restart). Only a new size (dock/undock) needs a fresh
+                    // decoder - NVTEGRA may not survive a size change inside one context.
+                    // Otherwise it is kept: reopening it was a visible hitch on every restart.
+                    decoderGeneration = generation;
+                    if (sameSizeAsDecoder(codecCtx, &assembled))
+                        logWrite("video", "stream restarted at %dx%d - decoder kept", codecCtx->width, codecCtx->height);
+                    else
+                    {
+                        avcodec_free_context(&codecCtx);
+                        codecCtx = openDecoder(codecId);
+                        noDecoder = codecCtx == NULL;
+                        if (noDecoder)
+                            break;
+                    }
                 }
 
                 decodeFrame(codecCtx, packet, frame, swFrame, &assembled);
@@ -754,8 +791,8 @@ static void runStreamSession(void)
     if (sock < 0)
         return;
 
-    reassemblyReset(settingsGetConnectionMode() == SettingsConnection_Internet);
-    DecodeJob job = { sock };
+    DecodeJob job = { sock, networkSessionIsInternet() };
+    reassemblyReset(job.internet);
     Thread decodeThread;
     if (R_FAILED(threadCreate(&decodeThread, decodeThreadFunc, &job, NULL,
             VIDEO_DECODE_THREAD_STACK_SIZE, VIDEO_DECODE_THREAD_PRIORITY, VIDEO_DECODE_THREAD_CORE)))

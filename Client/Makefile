@@ -57,7 +57,7 @@ else
 	BUILD	:=	build
 endif
 
-SOURCES		:=	. audio input network video menu common/logger common/fontcache common/appstate common/lang common/rs library settings transport control
+SOURCES		:=	. audio input network video menu common/logger common/fontcache common/appstate common/lang common/rs library settings transport control discovery
 DATA		:=	data
 INCLUDES	:=	.
 # App-selection menu icons (menu.c) - see romfs/icons/.

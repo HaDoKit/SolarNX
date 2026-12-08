@@ -101,6 +101,11 @@ static bool ensureFont(SDL_Renderer *renderer)
     return true;
 }
 
+FC_Font *overlayGetFont(SDL_Renderer *renderer)
+{
+    return ensureFont(renderer) ? s_font : NULL;
+}
+
 void overlayExit(void)
 {
     if (s_font != NULL)

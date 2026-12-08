@@ -8,8 +8,8 @@ internal static class Logger
 {
     private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "SolarNX.log");
 
-    // Truncated once per process start, not appended forever, so the file only ever reflects the
-    // build that's actually running right now.
+    // Started afresh once per process start, not appended forever, so the file only ever reflects the
+    // build that's actually running right now. The previous run's stays as SolarNX.prev.log.
     private static bool _truncatedThisRun;
 
     // Why the queue exists: Log() used to do its file I/O synchronously on the CALLING thread under
@@ -102,6 +102,12 @@ internal static class Logger
         {
             if (!_truncatedThisRun)
             {
+                try
+                {
+                    if (File.Exists(LogPath))
+                        File.Move(LogPath, Path.Combine(AppContext.BaseDirectory, "SolarNX.prev.log"), overwrite: true);
+                }
+                catch { /* held open elsewhere - the new log still starts */ }
                 // First write of this process truncates - folded into the first batch write itself
                 // (one syscall instead of a WriteAllText + AppendAllText pair).
                 File.WriteAllText(LogPath, batch.ToString());

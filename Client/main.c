@@ -18,6 +18,7 @@
 #include "transport/transport.h"
 #include "control/control.h"
 #include "control/remote.h"
+#include "discovery/discovery.h"
 
 // HID (network.c) blocks forever on its own accept/send loop, and video (video.c) blocks forever
 // pumping appMainLoop()/SDL - they can't both run on one thread, so HID gets its own. 0x4000
@@ -83,7 +84,8 @@ _Bool initNetwork() {
     // directly from hbmenu without nxlink at all) - the app should still run without it.
     logInit();
     // networkInit skips the HID listener in Internet mode (see network.c) - don't log it as up.
-    if (settingsGetConnectionMode() == SettingsConnection_Internet)
+    SettingsConnectionMode mode = settingsGetStartupMode();
+    if (mode == SettingsConnection_Internet)
         logWrite("network", "Internet mode - no HID TCP listener (the PC dials over UDP transport)");
     else
         logWrite("network", "HID listen socket up on port %d", SOLARNX_HID_PORT);
@@ -93,15 +95,20 @@ _Bool initNetwork() {
     if (!libraryStart())
         logWrite("library", "library listener failed to start - \"My games\" will stay empty");
 
-    // adb-like control/update channel (control/remote.c, TCP 19004). Wi-Fi only, like the library
+    // adb-like control/update channel (control/remote.c, TCP 19004). Wi-Fi and Auto, like the library
     // listener; not fatal either - without it the PC just can't manage or update this console.
     if (!remoteStart())
         logWrite("remote", "control listener failed to start");
 
     // Experimental Internet mode: this side dials the PC over one UDP port - session, library and
-    // the video/audio relay all go through transport.c instead of the listeners above.
-    if (settingsGetConnectionMode() == SettingsConnection_Internet && !transportStart())
-        logWrite("transport", "UDP transport failed to start - Internet mode won't connect");
+    // the video/audio relay all go through transport.c instead of the listeners above. Auto runs both,
+    // and transport.c stays quiet while the PC is on the local network.
+    if (mode != SettingsConnection_Wifi && !transportStart())
+        logWrite("transport", "UDP transport failed to start - Internet connections won't work");
+
+    // Wi-Fi and Auto: the chosen PC learns this console's address from this thread (discovery/discovery.h).
+    // In Internet mode transport.c looks by itself, and the thread only serves the menu's PC list.
+    discoveryStart(mode != SettingsConnection_Internet);
 
     return 1;
 }
@@ -125,14 +132,19 @@ static void pauseHidWhileMenu(void) {
     atomic_store(&s_hidPaused, false);
 }
 
-// Blocks forever: accepts one HID client at a time on SOLARNX_HID_PORT (19001, matching
+// Set when the HID thread has left its loop (the app is closing).
+static atomic_bool s_hidDone = false;
+
+// Blocks while the app runs: accepts one HID client at a time on SOLARNX_HID_PORT (19001, matching
 // SolarNX/Config.cs's HidPort) and keeps sending framed SolarNxHidPacket payloads (real live
 // input state, read fresh from input.c every packet) until the send fails (PC disconnected) or the
 // player asks to go back to the menu, then goes back to waiting for a reconnect - mirrors the
 // host's SessionController reconnect-on-drop loop.
 static void startNetwork(void) {
-    while (1) {
+    while (appIsRunning()) {
         pauseHidWhileMenu();
+        if (!appIsRunning())
+            break;
 
         logWrite("network", "waiting for PC to connect on HID port %d...", SOLARNX_HID_PORT);
 
@@ -159,8 +171,9 @@ static void startNetwork(void) {
             // Raised by inputRead() itself (hold-Minus gesture). Closing the connection is what
             // makes the host end the session: its SessionStopped closes the running game and
             // exits Big Picture on the PC (AppOrchestrator.OnSessionStopped).
-            if (appMenuRequested()) {
-                logWrite("network", "back to menu requested - closing the HID connection so the host ends the session");
+            if (appMenuRequested() || !appIsRunning()) {
+                logWrite("network", "%s - closing the HID connection so the host ends the session",
+                    appIsRunning() ? "back to menu requested" : "app closing");
                 networkCloseHidClient();
                 inputStopRumble();
                 break;
@@ -216,6 +229,16 @@ static void audioThreadFunc(void *arg) {
 static void networkThreadFunc(void *arg) {
     (void)arg;
     startNetwork();
+    atomic_store(&s_hidDone, true);
+}
+
+// Before anything is torn down: lets the HID thread close its session (bounded - it may sit in
+// accept(), with no session to close), then tells an Internet PC that the app is gone.
+static void sayGoodbye(bool hidThreadStarted) {
+    for (int i = 0; hidThreadStarted && i < 100 && !atomic_load(&s_hidDone); i++)
+        svcSleepThread(10000000ULL); // 10ms, up to 1s
+    transportSendExitBye();
+    svcSleepThread(100000000ULL); // 100ms for the datagrams to leave before the sockets go
 }
 
 // Shows the app-selection menu with its own SDL2 window/renderer/font (MenuContext), fully torn
@@ -246,15 +269,31 @@ static void waitForHidPaused(void) {
         svcSleepThread(10000000ULL); // 10ms, up to 2s total
 }
 
-// startNetwork() blocks forever with no exit condition of its own (see its doc comment) - this
-// thread runs for the process's whole lifetime and is deliberately never joined. When main()
-// returns, process exit tears the thread and its open socket down along with everything else -
-// there's nothing to signal it to stop cleanly first, and nothing that needs there to be, yet.
-void main() {
+// startNetwork() ends once the app is closing, unless it sits in accept(): the thread is never
+// joined (see sayGoodbye), process exit tears it down with everything else.
+//
+// HOME / sleep suspends the whole process, so a session just goes quiet: leave a trace of it in the log.
+static void appletEventHook(AppletHookType type, void *param)
+{
+    (void)param;
+    if (type == AppletHookType_OnFocusState)
+        logWrite("main", "focus %s", appletGetFocusState() == AppletFocusState_InFocus ? "gained" : "lost (HOME / overlay / sleep)");
+    else if (type == AppletHookType_OnResume)
+        logWrite("main", "resumed from suspend");
+    else if (type == AppletHookType_OnExitRequest)
+        logWrite("main", "the system asked the app to exit");
+}
+
+static void runApp(void) {
     // Pin this thread (which video.c's render loop runs on) to its own core - see
     // MAIN_THREAD_CORE's doc comment. Best-effort: a failure here just leaves this thread on
     // whatever core the system assigned it, not fatal to the rest of startup.
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, MAIN_THREAD_CORE, BIT(MAIN_THREAD_CORE));
+
+    // Same suspend behaviour as the default, but the focus change is also reported - see appletEventHook.
+    static AppletHookCookie hookCookie;
+    appletHook(&hookCookie, appletEventHook, NULL);
+    appletSetFocusHandlingMode(AppletFocusHandlingMode_SuspendHomeSleepNotify);
 
     // Mounts the embedded romfs (icons/etc for the menu below) - must happen before makeRenderer()
     // tries to load anything from "romfs:/...".
@@ -264,7 +303,12 @@ void main() {
     langInit();
 
     if (!initNetwork())
+    {
+        logInit(); // initNetwork() only fails before its own logInit()
+        logWrite("main", "network init failed: %s", networkInitError());
+        logExit();
         return;
+    }
 
 #ifdef SOLARNX_TEST_AUTOPICK
     // Test-build only (Makefile: TEST_AUTOPIICK=1): guest input in the Ryubing emulator is
@@ -286,7 +330,9 @@ void main() {
     // (networkInit) and romfs are up yet, so that's all there is to tear down.
     if (!runMenuScreen()) {
         logWrite("main", "exit requested from the menu - shutting down");
+        sayGoodbye(false);
         remoteExit();
+        discoveryStop();
         networkExit();
         romfsExit();
         return;
@@ -349,6 +395,9 @@ void main() {
     // Unlike startNetwork(), audioStart()'s loop checks appIsRunning() itself and actually
     // returns once the app is exiting - safe to wait for it here instead of leaving it to process
     // teardown the way the HID thread is.
+    if (!appIsRunning())
+        sayGoodbye(true);
+
     threadWaitForExit(&s_audioThread);
     threadClose(&s_audioThread);
     audioExit();
@@ -356,5 +405,16 @@ void main() {
     inputExit();
 
     remoteExit();
+    discoveryStop();
     romfsExit();
+}
+
+int main(void) {
+    // Without this, closing the app from HOME kills it outright: no Bye, and an Internet PC takes it
+    // for a dropped link and keeps the game running. With it, the app is asked to exit (and resumed
+    // if suspended) and has 15s to do so.
+    appletLockExit();
+    runApp();
+    appletUnlockExit();
+    return 0;
 }

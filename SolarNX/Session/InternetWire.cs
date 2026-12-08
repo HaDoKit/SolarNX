@@ -29,7 +29,7 @@ namespace SolarNX.Session;
 ///
 /// Everything else is sealed with the session keys (header as associated data, counter, AES-CTR, tag):
 ///   Switch → PC  Input       the 224-byte HID packet (Input/HidProtocol.cs)
-///   Switch → PC  Bye         session over (the player went back to the menu)
+///   Switch → PC  Bye         session over (the player went back to the menu); with u8 1: the app is closing
 ///   PC → Switch  End         session over (the PC ended it - e.g. the game closed)
 ///   PC → Switch  Video       one video datagram (header + shard), as VideoSender sent it
 ///   PC → Switch  Audio       one RTP-like Opus datagram, as AudioCaptureSender sent it
@@ -41,6 +41,8 @@ namespace SolarNX.Session;
 ///   PC → Switch  KeepaliveAck
 ///   PC → Switch  Control       (1.1) u8 type + payload - <see cref="ControlWire"/>
 ///   Switch → PC  ClientControl (1.1) u8 type + payload
+///   PC → Switch  InternetProfile (1.3) u8 length + rendezvous server (UTF-8, max 127), u8 length +
+///                              key (max 32), host id[8] - after the Welcome, and again 2s later
 ///
 /// The Switch says Hello every second until it gets a Welcome, then Keepalive every second; three
 /// seconds without anything valid from the PC send it back to Hello with a fresh nonce (new keys).
@@ -87,6 +89,14 @@ internal static class InternetWire
         /// <summary>Protocol 1.1: a control message Switch → PC, sealed - u8 type + payload
         /// (<see cref="ControlWire.ClientMessage"/>).</summary>
         ClientControl = 22,
+
+        /// <summary>Protocol 1.3: this PC's rendezvous server, its key and the host id, PC → Switch,
+        /// sealed - so nothing has to be typed on the Switch.</summary>
+        InternetProfile = 23,
+
+        /// <summary>Switch to PC, sealed: a chunk of the client log, the payload of
+        /// <see cref="ControlWire.ClientMessage.Log"/>.</summary>
+        ClientLog = 24,
     }
 
     public enum RejectReason : byte

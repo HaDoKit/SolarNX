@@ -16,6 +16,7 @@ static uint32_t s_debugSeq = 0;
 static uint32_t s_rttUs = 0;
 static uint32_t s_rumbleMessages = 0;
 static uint8_t s_rumbleLevels[8];
+static bool s_keyboardOpen = false; // the PC asked for the on-screen keyboard (protocol 1.2)
 
 const int kControlResolutions[CONTROL_RESOLUTION_COUNT][2] = {{640, 360}, {854, 480}, {960, 540}, {1280, 720}, {1920, 1080}};
 const int kControlFps[CONTROL_FPS_COUNT] = {24, 30, 45, 60};
@@ -128,6 +129,7 @@ void controlSessionReset(void)
     s_options = 0;
     s_debugInfo.valid = false;
     s_rttUs = 0;
+    s_keyboardOpen = false;
     s_queueHead = 0;
     s_queueCount = 0;
     enqueueLocked(ClientMessage_Hello, hello, sizeof(hello)); // the opener - goes out regardless
@@ -186,6 +188,38 @@ void controlSendSetting(uint8_t setting, int32_t value)
     uint8_t payload[8] = {setting, 0, 0, 0};
     memcpy(payload + 4, &value, 4);
     controlQueueClientMessage(ClientMessage_SetSetting, payload, sizeof(payload));
+}
+
+bool controlKeyboardOpen(void)
+{
+    mutexLock(&s_mutex);
+    bool open = s_keyboardOpen;
+    mutexUnlock(&s_mutex);
+    return open;
+}
+
+bool controlKeyboardSupported(void)
+{
+    mutexLock(&s_mutex);
+    bool supported = s_peerReady && s_pc.major == SOLARNX_PROTOCOL_MAJOR && s_pc.minor >= 2 && SOLARNX_PROTOCOL_MINOR >= 2;
+    mutexUnlock(&s_mutex);
+    return supported;
+}
+
+void controlSendKey(uint8_t kind, uint16_t code)
+{
+    uint8_t payload[4] = {kind, 0, (uint8_t)(code & 0xFF), (uint8_t)(code >> 8)};
+    controlQueueClientMessage(ClientMessage_KeyboardKey, payload, sizeof(payload));
+}
+
+void controlSendKeyboardToggle(void)
+{
+    controlQueueClientMessage(ClientMessage_KeyboardToggle, NULL, 0);
+}
+
+void controlSendKeyboardClose(void)
+{
+    controlQueueClientMessage(ClientMessage_KeyboardClose, NULL, 0);
 }
 
 bool controlPeerReady(void)
@@ -282,6 +316,21 @@ void controlHandleHostMessage(uint8_t type, const uint8_t *payload, size_t lengt
             memcpy(s_rumbleLevels, payload, 8);
             mutexUnlock(&s_mutex);
         }
+        break;
+    case HostMessage_KeyboardShow:
+        if (length >= 1)
+        {
+            mutexLock(&s_mutex);
+            s_keyboardOpen = true;
+            mutexUnlock(&s_mutex);
+            logWrite("control", "keyboard overlay shown%s", (payload[0] & 1) ? " (manual)" : "");
+        }
+        break;
+    case HostMessage_KeyboardHide:
+        mutexLock(&s_mutex);
+        s_keyboardOpen = false;
+        mutexUnlock(&s_mutex);
+        logWrite("control", "keyboard overlay hidden");
         break;
     default: // a newer PC's message this build doesn't know - ignored by design (protocol minor)
         break;

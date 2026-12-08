@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,6 +17,8 @@ public enum ConnectionMode
     Wifi,
     /// <summary>Experimental: the Switch dials the PC on one UDP port (see <see cref="InternetSession"/>).</summary>
     Internet,
+    /// <summary>Both at once, the Switch picks (see <see cref="AutoSession"/>).</summary>
+    Auto,
 }
 
 /// <summary>
@@ -74,6 +77,7 @@ public sealed class InternetSession : ISessionController
     private byte[]? _welcome;
     private InternetCrypto.Channel? _toSwitch;
     private InternetCrypto.Channel? _fromSwitch;
+    private InternetCrypto.Channel? _previousFromSwitch; // for an app-closing Bye after the peer was forgotten
     private InternetCrypto.ReplayWindow _replay = new();
     private long _sendCounter;
     private DateTime _lastFromPeerUtc;
@@ -99,6 +103,7 @@ public sealed class InternetSession : ISessionController
     private IPEndPoint? _server;
     private DateTime _serverResolvedUtc;
     private readonly HashSet<IPEndPoint> _relayed = new();
+    private bool _portZeroLogged; // receive loop only
 
     // Library transfer.
     private uint _offerId;
@@ -131,6 +136,16 @@ public sealed class InternetSession : ISessionController
     /// <summary>A Switch asks to pair: its name and the 6-digit code to compare with its screen.
     /// Answer with <see cref="CompletePairing"/>. Raised on the network thread.</summary>
     public event Action<string, int>? PairingRequested;
+
+    // Auto mode hooks (Session/AutoSession) - unset in plain Internet mode.
+    /// <summary>Given a paired Hello's device id and source address: true answers it with Reject
+    /// Busy.</summary>
+    internal Func<byte[], IPAddress, bool>? IsBusyElsewhere { get; init; }
+    /// <summary>Asked before a session starts; false ignores the input, and the next one asks again.
+    /// Called under this class's lock.</summary>
+    internal Func<bool>? TryBeginSession { get; init; }
+    /// <summary>A Switch completed a new handshake.</summary>
+    internal event Action? PeerConnected;
 
     public InternetSession(Config config, SwitchCompatibility compatibility)
     {
@@ -314,6 +329,12 @@ public sealed class InternetSession : ISessionController
         _socket = _videoRelay = _audioRelay = null;
     }
 
+    /// <summary>The connected Switch's device id (hex), or null.</summary>
+    public string? PeerDeviceId
+    {
+        get { lock (_lock) return _peerDeviceId is null ? null : Convert.ToHexString(_peerDeviceId); }
+    }
+
     // Caller holds _lock.
     private void ForgetPeer()
     {
@@ -323,7 +344,11 @@ public sealed class InternetSession : ISessionController
         _peerNonce = null;
         _welcome = null;
         _toSwitch?.Dispose();
-        _fromSwitch?.Dispose();
+        if (_fromSwitch is not null)
+        {
+            _previousFromSwitch?.Dispose();
+            _previousFromSwitch = _fromSwitch;
+        }
         _toSwitch = _fromSwitch = null;
     }
 
@@ -410,9 +435,21 @@ public sealed class InternetSession : ISessionController
 
     private void Handle(UdpClient socket, byte[] data, IPEndPoint from, bool viaRelay = false)
     {
-        if (!viaRelay && _server is not null && from.Equals(_server) && SolarNX.Rendezvous.RendezvousWire.Parse(data) is { } rvType)
+        // The server is recognised by its address and magic, not its port: a VPN/proxy tunnel on this PC
+        // (seen with xray's TUN mode) hands its datagrams over with source port 0.
+        if (!viaRelay && _server is not null && from.Address.Equals(_server.Address) && SolarNX.Rendezvous.RendezvousWire.Parse(data) is { } rvType)
         {
             HandleRendezvous(socket, rvType, data.AsSpan(SolarNX.Rendezvous.RendezvousWire.HeaderSize));
+            return;
+        }
+        // Nothing can be answered at port 0. The same tunnels deliver a Switch's direct datagrams like
+        // that (under the server's address); adopting it as the peer would only lead nowhere, while
+        // ignoring it makes the Switch fall back to the relay.
+        if (from.Port == 0)
+        {
+            if (!_portZeroLogged)
+                Logger.Log("InternetSession", $"ignoring datagrams from {from}: a VPN/proxy on this PC rewrites UDP sources - direct internet connections won't work through it");
+            _portZeroLogged = true;
             return;
         }
         if (!viaRelay)
@@ -445,6 +482,12 @@ public sealed class InternetSession : ISessionController
 
         // Everything else is sealed and only accepted from the current peer.
         byte[]? plain;
+        if (type == InternetWire.Type.Bye && IsLateAppClosingBye(data))
+        {
+            Logger.Log("InternetSession", "the Switch app was closed (after its session had been given up)");
+            AppClosed?.Invoke();
+            return;
+        }
         lock (_lock)
         {
             if (_peer is null || !_peer.Equals(from) || _fromSwitch is null) return;
@@ -453,6 +496,22 @@ public sealed class InternetSession : ISessionController
             _lastFromPeerUtc = DateTime.UtcNow;
         }
         HandleSealed(socket, type.Value, plain, from);
+    }
+
+    /// <summary>The Switch app is closing (a Bye with payload 1), whether or not a session was still
+    /// running - a game kept after a dropout can go.</summary>
+    public event Action? AppClosed;
+
+    private static bool IsAppClosing(byte[] byePayload) => byePayload is [1, ..];
+
+    // Sealed with the keys of a peer already forgotten (silent too long, or it said hello again).
+    private bool IsLateAppClosingBye(byte[] data)
+    {
+        lock (_lock)
+        {
+            var plain = _previousFromSwitch?.Open(data, InternetWire.HeaderSize, out _);
+            return plain is not null && IsAppClosing(plain);
+        }
     }
 
     private void HandleSealed(UdpClient socket, InternetWire.Type type, byte[] plain, IPEndPoint from)
@@ -469,11 +528,16 @@ public sealed class InternetSession : ISessionController
                     if (!_sessionActive)
                     {
                         if (DateTime.UtcNow - _endedByPcUtc < EndedByPcGrace) return; // leftovers of the ended session
+                        if (TryBeginSession?.Invoke() == false) return;
                         _sessionActive = true;
                         started = input;
                     }
                 }
                 break;
+            case InternetWire.Type.Bye when IsAppClosing(plain):
+                EndSession("the Switch app was closed", notifySwitch: false);
+                AppClosed?.Invoke(); // the session may have been given up already, with its game kept
+                return;
             case InternetWire.Type.Bye:
                 EndSession("the Switch went back to its menu", notifySwitch: false);
                 return;
@@ -482,6 +546,9 @@ public sealed class InternetSession : ISessionController
                 return;
             case InternetWire.Type.ClientControl when plain.Length >= 1:
                 ControlReceived?.Invoke((ControlWire.ClientMessage)plain[0], plain[1..]);
+                return;
+            case InternetWire.Type.ClientLog:
+                ControlReceived?.Invoke(ControlWire.ClientMessage.Log, plain);
                 return;
             case InternetWire.Type.LibReply when plain.Length >= 12:
                 lock (_lock)
@@ -541,12 +608,14 @@ public sealed class InternetSession : ISessionController
         }
 
         byte[] welcome;
+        var busyElsewhere = IsBusyElsewhere?.Invoke(deviceId, from.Address) == true; // outside _lock
         var endOld = false;
+        InternetCrypto.Channel? fresh = null; // set only by a new handshake
         lock (_lock)
         {
             var sameDevice = _peerDeviceId is not null && _peerDeviceId.AsSpan().SequenceEqual(deviceId);
             var peerGone = _peer is null || DateTime.UtcNow - _lastFromPeerUtc > PeerIdleTimeout;
-            if (!sameDevice && !peerGone && _sessionActive)
+            if (busyElsewhere || (!sameDevice && !peerGone && _sessionActive))
             {
                 welcome = InternetWire.Plain(InternetWire.Type.Reject, [(byte)InternetWire.RejectReason.Busy]);
             }
@@ -580,11 +649,59 @@ public sealed class InternetSession : ISessionController
                 // ignores the rest.
                 _welcome = _toSwitch.Seal(1, aad, [.. SessionController.BuildSessionConfig(_config).ToBytes(), .. PeerVersion.Own()]);
                 welcome = _welcome;
+                fresh = _toSwitch;
                 Logger.Log("InternetSession", $"'{device.Name}' connected from {from}");
             }
         }
         if (endOld) EndSession("the Switch reconnected", notifySwitch: false, dropout: true);
         Send(socket, welcome, from);
+        if (fresh is not null)
+        {
+            PeerConnected?.Invoke();
+            SendInternetProfile(socket, version, fresh, from);
+        }
+    }
+
+    // Right after the Welcome (the Switch needs it first to open anything sealed), and once more 2s
+    // later in case the datagram got lost - there is no acknowledgement.
+    private void SendInternetProfile(UdpClient socket, PeerVersion version, InternetCrypto.Channel channel, IPEndPoint to)
+    {
+        if (!ProtocolVersion.Supports(version.Protocol, ProtocolVersion.InternetProfile)) return;
+        var server = Encoding.UTF8.GetBytes(_config.RendezvousServer.Trim());
+        if (server.Length == 0) return;
+        if (server.Length > 127)
+        {
+            // The Switch's setting holds 127 bytes, and a truncated address would only send it
+            // somewhere else.
+            Logger.Log("InternetSession", "rendezvous server name is longer than 127 bytes - not sent to the Switch");
+            return;
+        }
+        var key = Encoding.UTF8.GetBytes(_config.RendezvousKey);
+        // Cut like the Register packet cuts it, so both sides present the server the same key.
+        if (key.Length > SolarNX.Rendezvous.RendezvousWire.KeySize) key = key[..SolarNX.Rendezvous.RendezvousWire.KeySize];
+        var hostId = new byte[InternetWire.HostIdSize];
+        Encoding.ASCII.GetBytes(_config.HostId).AsSpan(0, Math.Min(_config.HostId.Length, hostId.Length)).CopyTo(hostId);
+        byte[] payload = [(byte)server.Length, .. server, (byte)key.Length, .. key, .. hostId];
+
+        SendSealed(socket, InternetWire.Type.InternetProfile, payload, to);
+
+        CancellationToken ct;
+        lock (_lock)
+        {
+            if (_runCts is null) return;
+            ct = _runCts.Token;
+        }
+        _ = ObserveLoopAsync(RepeatAsync(), "internet profile");
+
+        async Task RepeatAsync()
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            lock (_lock)
+            {
+                if (!ReferenceEquals(_toSwitch, channel)) return; // another handshake since, or forgotten
+            }
+            SendSealed(socket, InternetWire.Type.InternetProfile, payload, to);
+        }
     }
 
     private void HandlePairStart(UdpClient socket, ReadOnlySpan<byte> payload, IPEndPoint from)
@@ -785,7 +902,7 @@ public sealed class InternetSession : ISessionController
                     Encoding.ASCII.GetBytes(_config.HostId).AsSpan(0, Math.Min(_config.HostId.Length, SolarNX.Rendezvous.RendezvousWire.HostIdSize)).CopyTo(body);
                     var key = Encoding.UTF8.GetBytes(_config.RendezvousKey);
                     key.AsSpan(0, Math.Min(key.Length, SolarNX.Rendezvous.RendezvousWire.KeySize)).CopyTo(body[SolarNX.Rendezvous.RendezvousWire.HostIdSize..]);
-                    if (LocalAddressTowards(server) is { } local)
+                    if (LanAddress(server) is { } local)
                         SolarNX.Rendezvous.RendezvousWire.WriteEndpoint(body[(SolarNX.Rendezvous.RendezvousWire.HostIdSize + SolarNX.Rendezvous.RendezvousWire.KeySize)..], new IPEndPoint(local, Port));
                     socket.Send(register, register.Length, server);
                 }
@@ -831,8 +948,30 @@ public sealed class InternetSession : ISessionController
         }
     }
 
-    // The LAN address this PC uses towards the server - what a Switch behind the same router should
-    // dial (see RendezvousWire). Connecting a UDP socket sends nothing; it only picks the route.
+    // This PC's home network address - what a Switch behind the same router should dial (see
+    // RendezvousWire). The route towards the server alone is not enough: with a VPN up it is the
+    // tunnel's address. So: a real adapter with a gateway, the routed one if it is among them.
+    private static IPAddress? LanAddress(IPEndPoint server)
+    {
+        var routed = LocalAddressTowards(server);
+        try
+        {
+            var lan = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up
+                    && n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.Wireless80211)
+                .Select(n => n.GetIPProperties())
+                .Where(p => p.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
+                .SelectMany(p => p.UnicastAddresses)
+                .Select(a => a.Address)
+                .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
+                .ToList();
+            if (lan.Count > 0 && (routed is null || !lan.Contains(routed))) return lan[0];
+        }
+        catch (NetworkInformationException) { }
+        return routed;
+    }
+
+    // Connecting a UDP socket sends nothing; it only picks the route.
     private static IPAddress? LocalAddressTowards(IPEndPoint server)
     {
         try

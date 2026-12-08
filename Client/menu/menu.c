@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <switch.h>
 #include <SDL2/SDL_image.h>
@@ -16,6 +17,7 @@
 #include "../common/appstate/appstate.h"
 #include "../common/lang/lang.h"
 #include "../control/control.h"
+#include "../discovery/discovery.h"
 
 #define MENU_OPTION_COUNT 3
 #define MENU_OPTION_LIBRARY 2 // index of the "My games" tile
@@ -248,12 +250,33 @@ static void drawButtonLayoutHint(MenuContext *context)
     // Above it: the connection mode (X opens the connection screen), with the Internet status.
     char connection[160];
     TransportStatus status = transportGetStatus();
+    SettingsConnectionMode running = settingsGetStartupMode();
     if (status == TransportStatus_Off)
         snprintf(connection, sizeof(connection), "%s", tr(Str_MenuSettingsWifi));
+    else if (running == SettingsConnection_Auto && (status == TransportStatus_Lan || networkHidConnected()))
+        snprintf(connection, sizeof(connection), "%s", tr(Str_MenuAutoWifi));
+    else if (running == SettingsConnection_Auto)
+        // Still looking / waiting for a choice: no path yet.
+        snprintf(connection, sizeof(connection), "%s%s",
+            tr(status == TransportStatus_Searching || status == TransportStatus_ChoosePc ? Str_MenuAutoPrefix : Str_MenuAutoInternetPrefix),
+            transportStatusText(status));
     else
         snprintf(connection, sizeof(connection), "%s%s", tr(Str_MenuInternetPrefix), transportStatusText(status));
     drawScaledText(context, MENU_RESX - 24 - scaledWidth(context, 0.5f, connection), MENU_RESY - 62, 0.5f,
-        status == TransportStatus_Off || status == TransportStatus_Connected ? kDim : kGold, connection);
+        status == TransportStatus_Off || status == TransportStatus_Connected || status == TransportStatus_Lan ? kDim : kGold, connection);
+
+    // Top of the stack (Wi-Fi, Auto): nothing connects over Wi-Fi until one of several PCs is chosen.
+    if (running != SettingsConnection_Internet && status != TransportStatus_ChoosePc)
+    {
+        char lanId[SETTINGS_HOST_ID_SIZE + 1], lanName[SETTINGS_PC_NAME_SIZE + 1];
+        settingsGetLanPc(lanId, lanName);
+        DiscoveredPc list[DISCOVERY_MAX_PCS];
+        if (lanId[0] == '\0' && discoveryGetList(list, DISCOVERY_MAX_PCS) >= 2)
+        {
+            const char *hint = tr(Str_SeveralPcsHint);
+            drawScaledText(context, MENU_RESX - 24 - scaledWidth(context, 0.5f, hint), MENU_RESY - 118, 0.5f, kGold, hint);
+        }
+    }
 
     // Above that: the PC's SolarNX, once it said (library channel / Internet Welcome) - gold when the
     // protocols differ, with which side to update.
@@ -273,10 +296,10 @@ static void drawButtonLayoutHint(MenuContext *context)
         compat == PcCompat_Same ? kDim : kGold, line);
 }
 
-// --- Settings screen (X): Wi-Fi / experimental Internet mode, PC address, pairing, language ---
+// --- Settings screen (X): Auto / Wi-Fi / experimental Internet mode, PC address, pairing, language ---
 
-#define CONNECTION_ROWS 8
-enum { ROW_MODE, ROW_ADDRESS, ROW_SERVER, ROW_SERVER_KEY, ROW_PC_ID, ROW_PAIR, ROW_LANGUAGE, ROW_RUMBLE };
+#define CONNECTION_ROWS 9
+enum { ROW_MODE, ROW_LAN_PC, ROW_ADDRESS, ROW_SERVER, ROW_SERVER_KEY, ROW_PC_ID, ROW_PAIR, ROW_LANGUAGE, ROW_RUMBLE };
 
 // The system keyboard applet; false if it couldn't be shown or the player cancelled.
 static bool editText(const char *header, const char *current, char *out, size_t size)
@@ -324,12 +347,28 @@ static void drawConnectionFrame(MenuContext *context, StarSystem *starSystem, in
     const char *languageName = language == SettingsLanguage_Russian ? "Русский"
                              : language == SettingsLanguage_English ? "English" : tr(Str_LanguageAuto);
 
+    char lanId[SETTINGS_HOST_ID_SIZE + 1], lanName[SETTINGS_PC_NAME_SIZE + 1];
+    settingsGetLanPc(lanId, lanName);
+    char lanPc[96];
+    if (lanId[0] == '\0')
+        snprintf(lanPc, sizeof(lanPc), "%s", tr(Str_LanPcNotChosen));
+    else
+    {
+        DiscoveredPc list[DISCOVERY_MAX_PCS];
+        int count = discoveryGetList(list, DISCOVERY_MAX_PCS);
+        bool found = false;
+        for (int i = 0; i < count; i++)
+            found = found || strcasecmp(list[i].hostId, lanId) == 0;
+        snprintf(lanPc, sizeof(lanPc), "%s%s", lanName[0] != '\0' ? lanName : lanId, found ? "" : tr(Str_LanPcNotFoundSuffix));
+    }
+
     const char *labels[CONNECTION_ROWS] = {
-        tr(Str_RowMode), tr(Str_RowAddress), tr(Str_RowServer), tr(Str_RowServerKey), tr(Str_RowPcId), tr(Str_RowPair),
+        tr(Str_RowMode), tr(Str_RowLanPc), tr(Str_RowAddress), tr(Str_RowServer), tr(Str_RowServerKey), tr(Str_RowPcId), tr(Str_RowPair),
         tr(Str_RowLanguage), tr(Str_RowRumble),
     };
     const char *values[CONNECTION_ROWS] = {
-        tr(mode == SettingsConnection_Internet ? Str_ModeInternet : Str_ModeWifi),
+        tr(mode == SettingsConnection_Auto ? Str_ModeAuto : mode == SettingsConnection_Internet ? Str_ModeInternet : Str_ModeWifi),
+        lanPc,
         address[0] != '\0' ? address : tr(Str_NotSet),
         server[0] != '\0' ? server : tr(Str_NoServer),
         tr(serverKey[0] != '\0' ? Str_KeySet : Str_KeyNone),
@@ -340,7 +379,7 @@ static void drawConnectionFrame(MenuContext *context, StarSystem *starSystem, in
             : settingsGetRumble() == SettingsRumble_All ? Str_RumbleAll : Str_Off),
     };
 
-    const int rowX = 160, rowW = MENU_RESX - 320, rowH = 46, rowTop = 84, rowPitch = 52;
+    const int rowX = 160, rowW = MENU_RESX - 320, rowH = 44, rowTop = 80, rowPitch = 49;
     for (int i = 0; i < CONNECTION_ROWS; i++)
     {
         int y = rowTop + i * rowPitch;
@@ -348,8 +387,8 @@ static void drawConnectionFrame(MenuContext *context, StarSystem *starSystem, in
         if (i == selected)
             for (int t = 0; t < 3; t++)
                 drawRoundedRect(context, rowX + t, y + t, rowW - t * 2, rowH - t * 2, 14, kGold);
-        drawScaledText(context, rowX + 24, y + 9, 0.6f, kDim, labels[i]);
-        drawScaledText(context, rowX + rowW - 24 - scaledWidth(context, 0.6f, values[i]), y + 9, 0.6f, kWhite, values[i]);
+        drawScaledText(context, rowX + 24, y + 8, 0.6f, kDim, labels[i]);
+        drawScaledText(context, rowX + rowW - 24 - scaledWidth(context, 0.6f, values[i]), y + 8, 0.6f, kWhite, values[i]);
     }
 
     int y = rowTop + CONNECTION_ROWS * rowPitch + 10;
@@ -358,16 +397,15 @@ static void drawConnectionFrame(MenuContext *context, StarSystem *starSystem, in
         drawScaledText(context, rowX, y + i * 28, 0.48f, kDim, notes[i]);
     y += 3 * 28 + 12;
 
-    // The mode in use was fixed at startup (transport running or not); a changed setting needs a restart.
-    bool internetRunning = transportGetStatus() != TransportStatus_Off;
-    if ((mode == SettingsConnection_Internet) != internetRunning)
+    // The mode in use was fixed at startup; a changed setting needs a restart.
+    if (mode != settingsGetStartupMode())
         drawScaledText(context, rowX, y, 0.55f, kGold, tr(Str_RestartNote));
-    else if (internetRunning)
+    else if (transportGetStatus() != TransportStatus_Off)
     {
         TransportStatus status = transportGetStatus();
         char line[160];
         snprintf(line, sizeof(line), "%s%s", tr(Str_StatusPrefix), transportStatusText(status));
-        drawScaledText(context, rowX, y, 0.55f, status == TransportStatus_Connected || status == TransportStatus_Paired ? kWhite : kGold, line);
+        drawScaledText(context, rowX, y, 0.55f, status == TransportStatus_Connected || status == TransportStatus_Paired || status == TransportStatus_Lan ? kWhite : kGold, line);
         if (status == TransportStatus_PairingCode)
         {
             // The numeric comparison: the same code must show on the PC before it's accepted there.
@@ -384,15 +422,108 @@ static void drawConnectionFrame(MenuContext *context, StarSystem *starSystem, in
     SDL_RenderPresent(context->renderer);
 }
 
+// --- The PCs on the local network (Settings > PC) ---
+
+static void drawLanPcFrame(MenuContext *context, StarSystem *starSystem, const DiscoveredPc *list, int count, int selected)
+{
+    SDL_Color bg = {5, 5, 8, 255};
+    SDL_ClearScreen(context, bg);
+    starsystem_draw(context, starSystem);
+    drawSolarNxTopBar(context);
+
+    const char *title = tr(Str_LanPcListTitle);
+    SDL_DrawText(context, MENU_RESX - 24 - FC_GetWidth(context->font, "%s", title), 14, kWhite, title);
+
+    char chosenId[SETTINGS_HOST_ID_SIZE + 1], chosenName[SETTINGS_PC_NAME_SIZE + 1];
+    settingsGetLanPc(chosenId, chosenName);
+
+    if (count == 0)
+    {
+        const char *line1 = tr(Str_LanSearching);
+        const char *line2 = tr(Str_LanSearchingHint);
+        SDL_DrawText(context, MENU_RESX / 2 - FC_GetWidth(context->font, "%s", line1) / 2, 300, kWhite, line1);
+        drawScaledText(context, MENU_RESX / 2 - scaledWidth(context, 0.55f, line2) / 2, 360, 0.55f, kDim, line2);
+    }
+
+    const int rowX = 160, rowW = MENU_RESX - 320, rowH = 46, rowTop = 84, rowPitch = 52;
+    for (int i = 0; i < count; i++)
+    {
+        int y = rowTop + i * rowPitch;
+        fillRoundedRect(context, rowX, y, rowW, rowH, 14, (SDL_Color){20, 21, 28, 220});
+        if (i == selected)
+            for (int t = 0; t < 3; t++)
+                drawRoundedRect(context, rowX + t, y + t, rowW - t * 2, rowH - t * 2, 14, kGold);
+
+        char line[160];
+        snprintf(line, sizeof(line), "%s  —  %s, %s", list[i].name,
+            tr(list[i].mode == DISCOVERY_MODE_AUTO ? Str_ModeAuto : list[i].mode == DISCOVERY_MODE_INTERNET ? Str_LanPcInternet : Str_LanPcWifi),
+            tr(list[i].flags & DISCOVERY_FLAG_ARMED ? Str_LanPcStreamingOn : Str_LanPcStreamingOff));
+        drawScaledText(context, rowX + 24, y + 9, 0.6f, kWhite, line);
+        if (strcasecmp(list[i].hostId, chosenId) == 0)
+        {
+            const char *mark = tr(Str_LanPcChosen);
+            drawScaledText(context, rowX + rowW - 24 - scaledWidth(context, 0.6f, mark), y + 9, 0.6f, kGold, mark);
+        }
+    }
+
+    const char *hint = tr(count > 0 ? Str_HintSelect : Str_HintBack);
+    drawScaledText(context, MENU_RESX / 2 - scaledWidth(context, 0.55f, hint) / 2, MENU_RESY - 34, 0.55f, kDim, hint);
+    SDL_RenderPresent(context->renderer);
+}
+
+// The list itself is refreshed by the discovery thread (browsing is on - see runConnectionScreen).
+static void runLanPcScreen(MenuContext *context, StarSystem *starSystem, PadState *pad)
+{
+    // The cursor follows a PC, not a row: the list changes under it. Starts on the chosen one.
+    char cursor[SETTINGS_HOST_ID_SIZE + 1], name[SETTINGS_PC_NAME_SIZE + 1];
+    settingsGetLanPc(cursor, name);
+
+    while (appMainLoop())
+    {
+        DiscoveredPc list[DISCOVERY_MAX_PCS];
+        int count = discoveryGetList(list, DISCOVERY_MAX_PCS);
+        int selected = 0;
+        for (int i = 0; i < count; i++)
+            if (strcasecmp(list[i].hostId, cursor) == 0)
+                selected = i;
+
+        padUpdate(pad);
+        u64 down = padGetButtonsDown(pad);
+        if (down & HidNpadButton_B)
+            return;
+        if (count > 0)
+        {
+            if ((down & HidNpadButton_AnyUp) && selected > 0)
+                selected--;
+            else if ((down & HidNpadButton_AnyDown) && selected + 1 < count)
+                selected++;
+            snprintf(cursor, sizeof(cursor), "%s", list[selected].hostId);
+            if (down & HidNpadButton_A)
+            {
+                settingsSetLanPc(list[selected].hostId, list[selected].name);
+                discoverySendClaim(&list[selected]);
+                logWrite("menu", "PC chosen: %s", list[selected].name);
+                return;
+            }
+        }
+
+        float dt = rendererTick();
+        starsystem_update(starSystem, dt);
+        drawLanPcFrame(context, starSystem, list, count, selected);
+        svcSleepThread(MENU_FRAME_NS);
+    }
+}
+
 static void runConnectionScreen(MenuContext *context, StarSystem *starSystem, PadState *pad)
 {
     int selected = 0;
+    discoverySetBrowsing(true); // the PC row and its list
     while (appMainLoop())
     {
         padUpdate(pad);
         u64 down = padGetButtonsDown(pad);
         if (down & HidNpadButton_B)
-            return;
+            break;
         if ((down & HidNpadButton_AnyUp) && selected > 0)
             selected--;
         else if ((down & HidNpadButton_AnyDown) && selected + 1 < CONNECTION_ROWS)
@@ -403,8 +534,13 @@ static void runConnectionScreen(MenuContext *context, StarSystem *starSystem, Pa
             char edited[SETTINGS_ADDRESS_MAX];
             if (selected == ROW_MODE)
             {
-                settingsSetConnectionMode(settingsGetConnectionMode() == SettingsConnection_Internet
-                    ? SettingsConnection_Wifi : SettingsConnection_Internet);
+                SettingsConnectionMode mode = settingsGetConnectionMode();
+                settingsSetConnectionMode(mode == SettingsConnection_Auto ? SettingsConnection_Wifi
+                    : mode == SettingsConnection_Wifi ? SettingsConnection_Internet : SettingsConnection_Auto);
+            }
+            else if (selected == ROW_LAN_PC)
+            {
+                runLanPcScreen(context, starSystem, pad);
             }
             else if (selected == ROW_ADDRESS)
             {
@@ -440,7 +576,7 @@ static void runConnectionScreen(MenuContext *context, StarSystem *starSystem, Pa
             }
             else if (transportGetStatus() != TransportStatus_Off)
             {
-                transportStartPairing(); // needs the Internet mode running - see the restart note otherwise
+                transportStartPairing(); // needs the transport running (Internet/Auto) - see the restart note otherwise
             }
         }
 
@@ -449,6 +585,7 @@ static void runConnectionScreen(MenuContext *context, StarSystem *starSystem, Pa
         drawConnectionFrame(context, starSystem, selected);
         svcSleepThread(MENU_FRAME_NS);
     }
+    discoverySetBrowsing(false);
 }
 
 static void drawMenuFrame(MenuContext *context, StarSystem *starSystem, int selectedIndex,

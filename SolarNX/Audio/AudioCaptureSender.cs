@@ -50,7 +50,15 @@ public sealed class AudioCaptureSender : IDisposable
     // SessionConfig it sends the client, so the two stay in sync instead of duplicating the literal.
     internal const int OpusBitrateBps = 160_000;
 
+    /// <summary>Time-shifted redundancy. Audio has no FEC, unlike video; on degraded Wi-Fi the
+    /// Switch lost up to ~46% of frames (2026-12 session). Resending frame N-1 right before frame N,
+    /// 20ms after its original, recovers isolated losses with no protocol change - the client plays
+    /// the copy in order if the original was lost and drops it as a duplicate otherwise. Costs
+    /// ~166 kbit/s.</summary>
+    private const bool AudioRedundancy = true;
+
     private readonly Config _config;
+    private readonly Func<Session.ConnectionMode> _effectiveMode;
 
     private WasapiLoopbackCapture? _capture;
     private BufferedWaveProvider? _buffer;
@@ -75,18 +83,20 @@ public sealed class AudioCaptureSender : IDisposable
     private static readonly TimeSpan ThroughputLogInterval = TimeSpan.FromSeconds(5);
     private long _bytesSinceLastLog;
     private long _packetsSinceLastLog;
+    private long _redundantPacketsSinceLastLog;
     private DateTime _lastThroughputLogUtc;
 
-    public AudioCaptureSender(Config config)
+    public AudioCaptureSender(Config config, Func<Session.ConnectionMode> effectiveMode)
     {
         _config = config;
+        _effectiveMode = effectiveMode;
     }
 
     public void Start()
     {
         _udpClient = new UdpClient();
         // Internet mode: to the loopback relay of Session/InternetSession, which forwards to the Switch.
-        if (_config.ConnectionMode == Session.ConnectionMode.Internet)
+        if (_effectiveMode() == Session.ConnectionMode.Internet)
             _udpClient.Connect("127.0.0.1", Session.InternetSession.AudioRelayPort);
         else
             _udpClient.Connect(_config.ClientIp, _config.AudioPort);
@@ -225,7 +235,12 @@ public sealed class AudioCaptureSender : IDisposable
 
             _bytesSinceLastLog = 0;
             _packetsSinceLastLog = 0;
+            _redundantPacketsSinceLastLog = 0;
             _lastThroughputLogUtc = DateTime.UtcNow;
+
+            // Last tick's RTP packet, for AudioRedundancy. The packetizer is only created in
+            // Start(), so it always belongs to the current SSRC.
+            byte[]? previousPacket = null;
 
             // Continuous, clock-paced sender (engineering diary): WASAPI loopback delivers nothing
             // while the system has no active audio stream (pure silence), and the old inner loop
@@ -294,20 +309,11 @@ public sealed class AudioCaptureSender : IDisposable
                 var encodedLength = _opusEncoder!.Encode(pcmShorts, samplesPerChannel, opusBuffer.AsSpan()!, opusBuffer!.Length);
                 var packet = _rtpPacketizer!.Wrap(opusBuffer.AsSpan(0, encodedLength), samplesPerChannel);
 
-                try
-                {
-                    _udpClient!.Send(packet, packet.Length);
-                    _bytesSinceLastLog += packet.Length;
-                    _packetsSinceLastLog++;
-                }
-                catch (Exception ex)
-                {
-                    // UDP send failures are a local/routing problem, not a "connection" dropping -
-                    // unlike the old TCP path, there's nothing to reconnect. Log and keep going; the
-                    // client's own RTP jitter buffer/Opus PLC is what's meant to absorb any gap this
-                    // causes on the wire, not a host-side retry.
-                    Logger.Log("AudioCaptureSender", $"UDP send failed: {ex.Message}");
-                }
+                // The previous frame's copy goes first, so a client that lost the original still
+                // gets the two in order.
+                if (previousPacket is not null && TrySend(previousPacket)) _redundantPacketsSinceLastLog++;
+                TrySend(packet);
+                if (AudioRedundancy) previousPacket = packet.ToArray(); // own copy, whatever Wrap does with its buffer
 
                 if (_debugWriter is not null)
                 {
@@ -323,9 +329,10 @@ public sealed class AudioCaptureSender : IDisposable
                     var bufferForLog = _buffer;
                     var bufferedMs = bufferForLog?.BufferedDuration.TotalMilliseconds ?? 0;
                     var kbps = _bytesSinceLastLog * 8.0 / 1000.0 / sinceLastLog.TotalSeconds;
-                    Logger.Log("AudioCaptureSender", $"throughput: {_bytesSinceLastLog} bytes / {_packetsSinceLastLog} packets over {sinceLastLog.TotalSeconds:F1}s ({kbps:F1} kbit/s), buffered={bufferedMs:F0}ms");
+                    Logger.Log("AudioCaptureSender", $"throughput: {_bytesSinceLastLog} bytes / {_packetsSinceLastLog} packets over {sinceLastLog.TotalSeconds:F1}s ({kbps:F1} kbit/s incl. {_redundantPacketsSinceLastLog} redundant), buffered={bufferedMs:F0}ms");
                     _bytesSinceLastLog = 0;
                     _packetsSinceLastLog = 0;
+                    _redundantPacketsSinceLastLog = 0;
                     _lastThroughputLogUtc = now;
                 }
 
@@ -353,6 +360,26 @@ public sealed class AudioCaptureSender : IDisposable
         finally
         {
             Mmcss.Revert(senderMmcssHandle);
+        }
+    }
+
+    private bool TrySend(byte[] packet)
+    {
+        try
+        {
+            _udpClient!.Send(packet, packet.Length);
+            _bytesSinceLastLog += packet.Length;
+            _packetsSinceLastLog++;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // UDP send failures are a local/routing problem, not a "connection" dropping - unlike
+            // the old TCP path, there's nothing to reconnect. Log and keep going; the client's own
+            // RTP jitter buffer/Opus PLC is what's meant to absorb any gap this causes on the wire,
+            // not a host-side retry.
+            Logger.Log("AudioCaptureSender", $"UDP send failed: {ex.Message}");
+            return false;
         }
     }
 

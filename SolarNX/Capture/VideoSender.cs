@@ -34,7 +34,8 @@ namespace SolarNX.Capture;
 /// little-endian, mirrored by the Switch's Client/video/videowire.h:
 ///   0  u8  magic 0x53 ('S')         8  u32 frame number (starts random, +1 per frame)
 ///   1  u8  version (2)             12  u32 frame size in bytes (Annex B, before padding)
-///   2  u8  flags (bit 0: keyframe, bit 1: H.265 - else H.264)
+///   2  u8  flags (bit 0: keyframe, bit 1: H.265 - else H.264, bit 2: intra refresh - the Switch
+///          keeps decoding after a lost frame instead of waiting for a keyframe)
 ///   3  u8  block index
 ///   4  u8  block count
 ///   5  u8  shard index in the block (data shards first, then parity)
@@ -59,6 +60,7 @@ public sealed class VideoSender : IDisposable
     public const byte Version = 2;
     public const byte FlagKeyframe = 0x01;
     public const byte FlagHevc = 0x02;
+    public const byte FlagIntraRefresh = 0x04;
 
     private const int MaxDataShardsPerBlock = 64;
     // Wi-Fi: occasional single losses. Internet: losses come in bursts (a router or the ISP dropping
@@ -116,6 +118,7 @@ public sealed class VideoSender : IDisposable
     private const byte RtpPayloadType = 96; // ffmpeg's rtp muxer default; anything else is its RTCP
 
     private readonly bool _hevc;
+    private readonly bool _intraRefresh;
     private readonly Socket _rtpSocket;
     private readonly Socket _sendSocket;
     private readonly IDisposable? _qosFlow;
@@ -148,10 +151,13 @@ public sealed class VideoSender : IDisposable
     /// <param name="adaptiveFec">Wi-Fi: let <see cref="OnClientTelemetry"/> move the parity percentage
     /// between <paramref name="minParityPercent"/> and <paramref name="maxParityPercent"/>.
     /// Ignored in Internet mode (fixed <see cref="ParityRatioInternet"/>).</param>
+    /// <param name="intraRefresh">The encoder runs periodic intra refresh - told to the Switch in every
+    /// datagram (<see cref="FlagIntraRefresh"/>).</param>
     public VideoSender(IPEndPoint target, int fps, VideoCodec codec, bool internet = false,
-        bool adaptiveFec = true, int minParityPercent = 10, int maxParityPercent = 35)
+        bool adaptiveFec = true, int minParityPercent = 10, int maxParityPercent = 35, bool intraRefresh = false)
     {
         _internet = internet;
+        _intraRefresh = intraRefresh;
         _adaptiveFec = adaptiveFec && !internet;
         // Clamp the configured bounds to a sane range: an old/hand-edited config.json must not be
         // able to ask for 200% parity or a min above max. The per-block Math.Min(MaxParity, ...)
@@ -410,7 +416,7 @@ public sealed class VideoSender : IDisposable
         var header = _datagram.AsSpan(0, HeaderSize);
         header[0] = Magic;
         header[1] = Version;
-        header[2] = (byte)((_frameKeyframe ? FlagKeyframe : 0) | (_hevc ? FlagHevc : 0));
+        header[2] = (byte)((_frameKeyframe ? FlagKeyframe : 0) | (_hevc ? FlagHevc : 0) | (_intraRefresh ? FlagIntraRefresh : 0));
         header[4] = (byte)blockCount;
         header[7] = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(header[8..], number);

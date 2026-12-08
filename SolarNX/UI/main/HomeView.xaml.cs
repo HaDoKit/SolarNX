@@ -15,6 +15,10 @@ public partial class HomeView : System.Windows.Controls.UserControl
     private readonly AppOrchestrator _orchestrator;
     private readonly ScreenPreviewSource _screenPreview = new();
 
+    // What IpBox was last filled with. Only a differing text is something the user typed: without
+    // this, an untouched box would write its stale value over an address LAN discovery just learned.
+    private string _shownIp = "";
+
     public event Action? SettingsRequested;
     public event Action? LibraryRequested;
 
@@ -24,7 +28,7 @@ public partial class HomeView : System.Windows.Controls.UserControl
         _config = config;
         _orchestrator = orchestrator;
 
-        IpBox.Text = _config.ClientIp;
+        IpBox.Text = _shownIp = _config.ClientIp;
         IpBox.LostFocus += (_, _) => SaveClientIp();
         ToggleStreamingButton.Click += (_, _) => ToggleStreaming();
         SettingsButton.Click += (_, _) => SettingsRequested?.Invoke();
@@ -41,6 +45,15 @@ public partial class HomeView : System.Windows.Controls.UserControl
         Loc.Changed += RefreshMode;
         _orchestrator.Compatibility.Changed += () => Dispatcher.BeginInvoke(RefreshCompatibility);
         _orchestrator.Updates.Changed += () => Dispatcher.BeginInvoke(RefreshUpdate);
+        _orchestrator.ClientIpChanged += () => Dispatcher.BeginInvoke(RefreshClientIp);
+    }
+
+    /// <summary>Shows an address found by LAN discovery - not in Internet mode (the field shows the
+    /// pairing state there), and not while the user is in the field.</summary>
+    private void RefreshClientIp()
+    {
+        if (_config.ConnectionMode == SolarNX.Session.ConnectionMode.Internet || IpBox.IsKeyboardFocusWithin) return;
+        IpBox.Text = _shownIp = _config.ClientIp;
     }
 
     /// <summary>"SolarNX X is available", what that means for the Switch app, and a link to the
@@ -88,7 +101,7 @@ public partial class HomeView : System.Windows.Controls.UserControl
         CompatLabel.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    /// <summary>Wi-Fi: the editable client IP. Internet (experimental): the Switch finds this PC
+    /// <summary>Wi-Fi and Auto: the editable client IP. Internet (experimental): the Switch finds this PC
     /// itself, so the same field shows how many Switches are paired, read-only.
     /// Called on start and whenever the settings screen closes.</summary>
     public void RefreshMode()
@@ -97,6 +110,7 @@ public partial class HomeView : System.Windows.Controls.UserControl
         var paired = SolarNX.Session.PairedDevices.All.Count;
         IpLabel.Text = internet ? Loc.F("Home.InternetLabel", SolarNX.Session.InternetSession.Port) : Loc.T("Home.ClientIp");
         IpBox.Text = internet ? (paired == 0 ? Loc.T("Home.NoPaired") : Loc.F("Home.PairedCount", paired)) : _config.ClientIp;
+        _shownIp = IpBox.Text;
         IpBox.IsReadOnly = internet;
         RefreshStatus();
         RefreshCompatibility();
@@ -107,9 +121,13 @@ public partial class HomeView : System.Windows.Controls.UserControl
     {
         if (_config.ConnectionMode == SolarNX.Session.ConnectionMode.Internet) return; // the field shows the pairing state
         var ip = IpBox.Text.Trim();
-        if (ip == _config.ClientIp) return;
-        _config.ClientIp = ip;
-        _config.Save();
+        if (ip == _shownIp)
+        {
+            IpBox.Text = _shownIp = _config.ClientIp; // untouched - catch up with discovery
+            return;
+        }
+        _shownIp = ip;
+        _orchestrator.SetClientIp(ip);
     }
 
     private void ToggleStreaming()
@@ -171,14 +189,20 @@ public partial class HomeView : System.Windows.Controls.UserControl
             StatusLabel.Text = targetName is null
                 ? Loc.T("Home.StatusStreaming")
                 : Loc.F("Home.StatusStreamingTarget", targetName);
+            // Auto picks the path by itself - say which one it is.
+            if (_config.ConnectionMode == SolarNX.Session.ConnectionMode.Auto)
+                StatusLabel.Text += $" ({Loc.T(_orchestrator.EffectiveMode == SolarNX.Session.ConnectionMode.Internet ? "Home.PathInternet" : "Home.PathWifi")})";
         }
         else
         {
             ToggleStreamingButton.Content = Loc.T("Home.Stop");
             ApplyToggleButtonStyle("Stop");
-            StatusLabel.Text = _config.ConnectionMode == SolarNX.Session.ConnectionMode.Internet
-                ? Loc.F("Home.StatusWaitingInternet", SolarNX.Session.InternetSession.Port)
-                : Loc.T("Home.StatusWaiting");
+            StatusLabel.Text = _config.ConnectionMode switch
+            {
+                SolarNX.Session.ConnectionMode.Internet => Loc.F("Home.StatusWaitingInternet", SolarNX.Session.InternetSession.Port),
+                SolarNX.Session.ConnectionMode.Auto => Loc.T("Home.StatusWaitingAuto"),
+                _ => Loc.T("Home.StatusWaiting"),
+            };
         }
 
         // "Show screen" only makes sense once a client is actually connected and streaming -

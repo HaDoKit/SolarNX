@@ -31,6 +31,14 @@ public readonly record struct ProtocolVersion(ushort Major, ushort Minor)
     /// <summary>Control messages, rumble, debug mode, the version exchange.</summary>
     public static readonly ProtocolVersion ControlMessages = new(1, 1);
 
+    /// <summary>On-screen keyboard: the PC tells the Switch when a text field needs input (Show/Hide),
+    /// and the Switch sends key events the PC injects (Session/ControlWire.cs).</summary>
+    public static readonly ProtocolVersion Keyboard = new(1, 2);
+
+    /// <summary>The PC hands the Switch its rendezvous server, key and host id after an Internet-mode
+    /// handshake (InternetWire.Type.InternetProfile).</summary>
+    public static readonly ProtocolVersion InternetProfile = new(1, 3);
+
     public static ProtocolVersion? Parse(string? text)
     {
         var parts = text?.Trim().Split('.');

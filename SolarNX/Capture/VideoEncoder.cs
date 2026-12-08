@@ -25,6 +25,7 @@ namespace SolarNX.Capture;
 public sealed class VideoEncoder : IDisposable
 {
     private readonly Config _config;
+    private readonly Func<Session.ConnectionMode> _effectiveMode;
     private Process? _ffmpeg;
     private VideoSender? _sender;
 
@@ -54,9 +55,10 @@ public sealed class VideoEncoder : IDisposable
     // without weakening detection of a genuine mid-stream hang.
     private static readonly TimeSpan StartupGrace = TimeSpan.FromSeconds(15);
 
-    public VideoEncoder(Config config)
+    public VideoEncoder(Config config, Func<Session.ConnectionMode> effectiveMode)
     {
         _config = config;
+        _effectiveMode = effectiveMode;
     }
 
     /// <summary>The bitrate actually in use by the currently-running ffmpeg process, or null if
@@ -136,7 +138,8 @@ public sealed class VideoEncoder : IDisposable
         ActiveBitrateKbps = bitrateKbps;
         // Internet mode: to the loopback relay, which forwards each datagram to the Switch over the
         // session's one UDP port (Session/InternetSession).
-        var switchEndpoint = _config.ConnectionMode == Session.ConnectionMode.Internet
+        var internet = _effectiveMode() == Session.ConnectionMode.Internet; // read once: target and parity must agree
+        var switchEndpoint = internet
             ? new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, Session.InternetSession.VideoRelayPort)
             : VideoSender.ResolveTarget(_config.ClientIp, _config.VideoPort);
         var encoder = EncoderSelection.Resolve(encoderOverride ?? _config.Encoder);
@@ -145,10 +148,11 @@ public sealed class VideoEncoder : IDisposable
         ActiveCodec = codec;
         var pixelFormat = EncoderSelection.PixelFormat(encoder);
         _sender = new VideoSender(switchEndpoint, _config.Fps, codec,
-            internet: _config.ConnectionMode == Session.ConnectionMode.Internet,
+            internet: internet,
             adaptiveFec: _config.AdaptiveFec,
             minParityPercent: _config.MinParityPercent,
-            maxParityPercent: _config.MaxParityPercent);
+            maxParityPercent: _config.MaxParityPercent,
+            intraRefresh: internet && encoder == EncoderKind.Nvenc);
         _sender.WindowFps += fps => OutputFps?.Invoke(fps);
         // RTP over plain udp:// (not rtp://, which would also send RTCP to a second port nobody
         // listens on). Loopback has no 1500-byte MTU: big packets keep a frame to a few datagrams.
@@ -168,6 +172,12 @@ public sealed class VideoEncoder : IDisposable
         var nvenc = nvencOverride ?? (_config.NvencPreset, _config.NvencTune);
         ActiveNvenc = nvenc;
         var encodeArgs = EncoderSelection.EncodeArgs(encoder, codec, keyframeInterval, nvenc.Preset, nvenc.Tune);
+        // Internet mode with NVENC: periodic intra refresh over the same ~0.5s, so the picture heals after
+        // a lost frame without the Switch freezing until a keyframe (ffmpeg's CLI can't be told to emit an
+        // IDR at runtime). NVENC then runs an infinite GOP; a forced IDR every IdrSeconds remains for a
+        // stream start, or decoder reset, that has no keyframe to begin at.
+        if (internet && encoder == EncoderKind.Nvenc)
+            encodeArgs += $" -intra-refresh 1 -forced-idr 1 -force_key_frames \"expr:eq(mod(n,{_config.Fps * IdrSeconds}),0)\"";
 
         // gfxcapture scales to the stream's target resolution itself (resize_mode=scale) - no
         // separate -vf scale step needed. hwdownload+format=bgra brings the D3D11 hardware frame
@@ -288,6 +298,9 @@ public sealed class VideoEncoder : IDisposable
 
     // See the -bufsize argument in Start.
     private const int VbvFrames = 4;
+
+    // Internet intra refresh: how often a full IDR still goes out.
+    private const int IdrSeconds = 2;
 
     public void Stop()
     {

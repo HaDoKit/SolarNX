@@ -33,6 +33,9 @@
     <sys:String x:Key="Home.StatusStreaming">Статус: клиент подключён, идёт трансляция</sys:String>
     <sys:String x:Key="Home.StatusStreamingTarget">Статус: клиент подключён, идёт трансляция — {0}</sys:String>
     <sys:String x:Key="Home.StatusWaitingInternet">Статус: ожидание Switch через интернет (UDP {0})…</sys:String>
+    <sys:String x:Key="Home.StatusWaitingAuto">Статус: ожидание Switch (Wi-Fi или интернет)…</sys:String>
+    <sys:String x:Key="Home.PathWifi">Wi-Fi</sys:String>
+    <sys:String x:Key="Home.PathInternet">Интернет</sys:String>
     <sys:String x:Key="Home.StatusWaiting">Статус: ожидание подключения клиента…</sys:String>
     <sys:String x:Key="Home.UpdateAvailable">Доступна SolarNX {0}.</sys:String>
     <sys:String x:Key="Home.UpdateOpen">Открыть страницу выпуска</sys:String>
@@ -60,7 +63,7 @@
     <sys:String x:Key="Home.CompatUpdateSwitch">На Switch SolarNX {0} — несовместима с этой версией. Трансляция не запустится: обновите приложение на Switch.</sys:String>
     <sys:String x:Key="Home.CompatUpdatePc">На Switch SolarNX {0} — несовместима с этой версией. Трансляция не запустится: обновите SolarNX на ПК.</sys:String>
     <sys:String x:Key="Home.ShowScreen">Показать экран</sys:String>
-    <sys:String x:Key="Home.EnterIpFirst">Сначала укажите IP клиента.</sys:String>
+    <sys:String x:Key="Home.EnterIpFirst">Откройте SolarNX на Switch в той же сети — он найдётся автоматически. Или введите его IP.</sys:String>
 
     <sys:String x:Key="Settings.Title">Настройки</sys:String>
     <sys:String x:Key="Settings.Language">Язык</sys:String>
@@ -68,19 +71,20 @@
     <sys:String x:Key="Settings.LanguageAuto">Как в Windows</sys:String>
     <sys:String x:Key="Settings.Connection">Подключение</sys:String>
     <sys:String x:Key="Settings.Mode">Режим</sys:String>
+    <sys:String x:Key="Settings.ModeAuto">Авто (рекомендуется)</sys:String>
     <sys:String x:Key="Settings.ModeWifi">Wi-Fi (локальная сеть)</sys:String>
     <sys:String x:Key="Settings.ModeInternet">Интернет (экспериментально)</sys:String>
     <sys:String x:Key="Settings.PairedSwitches">Привязанные Switch</sys:String>
     <sys:String x:Key="Settings.PairButton">Привязать Switch…</sys:String>
     <sys:String x:Key="Settings.ForgetAll">Забыть все</sys:String>
-    <sys:String x:Key="Settings.InternetHint">Экспериментальный режим. Без сервера: пробросьте на роутере UDP-порт 19010 на этот компьютер, а на Switch (X в главном меню) выберите «Интернет» и введите внешний адрес ПК. С сервером-посредником проброс не нужен: на Switch укажите сервер и ID этого ПК. Затем один раз привяжите Switch. Трафик шифруется. Режим применяется при следующем включении трансляции.</sys:String>
+    <sys:String x:Key="Settings.InternetHint">Экспериментальный режим. Самый простой путь — с сервером-посредником: укажите здесь сервер и ключ, включите трансляцию, а на Switch (X в главном меню) выберите «Интернет» и один раз привяжите его, находясь в одной сети с ПК. Switch сам найдёт ПК и получит сервер, ключ и ID — вводить ничего не нужно. Без сервера: пробросьте на роутере UDP-порт 19010 на этот компьютер и введите на Switch внешний адрес ПК. Трафик шифруется. Режим применяется при следующем включении трансляции.</sys:String>
     <sys:String x:Key="Settings.HostId">ID этого ПК</sys:String>
     <sys:String x:Key="Settings.Server">Сервер-посредник</sys:String>
     <sys:String x:Key="Settings.ServerKey">Ключ сервера</sys:String>
     <sys:String x:Key="Settings.ServerHint">Необязательно. Адрес вашего сервера SolarNX Rendezvous (адрес или адрес:порт, по умолчанию порт 19020) и его ключ доступа, если он задан. См. документацию «Сервер для игры через интернет».</sys:String>
     <sys:String x:Key="Settings.ForgetConfirm">Забыть все привязанные Switch? Им придётся привязаться заново.</sys:String>
     <sys:String x:Key="Settings.NoPaired">Нет — привяжите Switch, чтобы подключаться через интернет.</sys:String>
-    <sys:String x:Key="Settings.PairingNeedsStreaming">Сначала включите трансляцию в режиме «Интернет» — привязка идёт через его соединение.</sys:String>
+    <sys:String x:Key="Settings.PairingNeedsStreaming">Сначала включите трансляцию в режиме «Авто» или «Интернет» — привязка идёт через его соединение.</sys:String>
     <sys:String x:Key="Settings.Video">Видео</sys:String>
     <sys:String x:Key="Settings.Resolution">Разрешение</sys:String>
     <sys:String x:Key="Settings.ResolutionAuto">Авто: 720p в руках, 1080p в доке</sys:String>

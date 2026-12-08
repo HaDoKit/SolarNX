@@ -6,6 +6,60 @@ Versions follow [Semantic Versioning](https://semver.org/). While the project is
 (`0.x.y-alpha`), settings, the library and the protocol are not guaranteed to be compatible between
 versions: install the same version on the PC and on the Switch.
 
+## [0.3.0-alpha] — 2026-12-08
+
+### Keyboard
+
+- Added: on-screen keyboard (protocol 1.2). When a text field on the PC gets focus (a text caret or an open IME), the Switch shows a semi-transparent keyboard over the stream; L + R + Plus toggles it manually. EN/RU letters, Android/iOS-style "?123" and "#+=" symbol pages, Shift/Caps, space, backspace, Enter and arrows; navigation with the D-pad/left stick + A/B/X/Y/Plus/Minus, and touch.
+- Added: two brand themes — dark for bright scenes and warm light for dark scenes — picked automatically from the average brightness of the frame under the keyboard (smoothed, with hysteresis); SolarNX gold accents.
+- Added: the PC injects typed characters with SendInput (Unicode by default, so any Windows layout works; hardware scan codes as a config option for games that ignore injected Unicode). New config: KeyboardEnabled, KeyboardAutoShow, KeyboardUnicodeInput.
+- Changed: the gamepad is suspended while the keyboard is open — as with the debug menu, the Switch keeps sending a controller at rest, and the keyboard consumes the presses and touches.
+
+### Connection
+
+- Added: the Switch lists the PCs on the local network and you pick one (a single PC is picked automatically) — no need to type the Switch's IP on the PC (UDP 19005).
+- Added: the PC learns the Switch's IP address by itself and follows it when the router assigns a new one; typing it by hand still works.
+- Added: the installer adds a Windows Firewall rule "SolarNX" for private and domain networks (removed on uninstall).
+- Added: Auto connection mode (default for new installs) — plain Wi-Fi at home, Internet away from home, with no switching or restart; the PC shows which path is in use. Existing installs keep their mode.
+- Improved: in Auto mode an idle Internet connection drops back to Wi-Fi once the PC is found at home, but never in the middle of a game.
+
+### Internet mode
+
+- Added: pairing over the local network without typing an address.
+- Added: after pairing the Switch receives the rendezvous server, key and PC ID from the PC automatically.
+- Improved: the Switch looks for the paired PC on the local network before asking the server.
+- Fixed: the server relay did not work when the PC runs a VPN/proxy in TUN mode (datagrams arriving from port 0).
+- Fixed: with a VPN up on the PC, the tunnel's address was registered on the server as the PC's home network address.
+- Fixed: no video over the Internet (the session settings were lost when picking a game).
+- Fixed: closing the Switch app now ends the session and closes the library game, even if the PC had already given the session up; a real connection dropout still keeps the game running for 90 s.
+
+### Streaming quality and audio
+
+- Fixed: audio dropouts, on Wi-Fi too — after a network stall the Switch's audio socket overflowed with the backlog; the client now drains it and skips old sound to stay live.
+- Added: audio redundancy — each audio frame is sent again together with the next one, so single losses are recovered (about 166 kbit/s of extra traffic); the Switch silently drops the duplicates.
+- Added: new audio counters in the Switch log, and the PC logs concealed (lost) audio frames.
+- Improved: Internet video with NVENC uses intra refresh with a full keyframe every 2 s — after a lost frame the Switch keeps decoding instead of freezing for up to 0.5 s.
+- Improved: the Switch keeps its video decoder when the PC restarts the encoder at the same resolution, so there is less of a hitch.
+- Improved: adaptive bitrate — audio losses alone never push it below 50% of the ceiling, steps are 15%, and it rises at most every 20 s after 4 clean windows.
+- Improved: Internet sessions with adaptive bitrate start at no more than 4000 kbps and no more than the last good Internet bitrate; Wi-Fi sessions start at the ceiling as before.
+- Improved: fewer encoder restarts — changes under 8% add up first, restarts are at least 15 s apart, and a drop of more than 25% applies at once.
+- Improved: settings changed in the debug menu are applied together, 2 s after the last change, and keep the current adaptive bitrate; traffic priority no longer restarts the video.
+
+### Switch client
+
+- Added: the Switch log is forwarded to the PC into `logs\switch-YYYY-MM-DD.log` next to SolarNX.log (including the end of the previous run) — no FTP needed.
+- Added: the Switch log records the app losing and regaining focus, resuming and exit requests, and why networking failed to start.
+
+### PC
+
+- Improved: the previous run's log is kept as SolarNX.prev.log.
+- Fixed: a partly uploaded Switch update is now deleted and sent again instead of being skipped forever.
+
+### Protocol and compatibility
+
+- Changed: protocol 1.1 → 1.3 — keyboard messages, InternetProfile (Internet type 23), the client log (Internet type 24 / control 8), KeyframeRequest (control 7), video header flag bit 2 (intra refresh) and the "app closing" flag in Bye. Install the same version on the PC and the Switch.
+- Note for server operators: the rendezvous server is unchanged in this release — no redeploy needed.
+
 ## [0.2.15-alpha] — 2026-12-04
 
 - Fixed: in-game audio crackle. The Switch client's audout-queue "drift" controller treated a completely full 4-slot queue (80 ms) as overflow and dropped a whole frame every 500 ms — about 4% of the audio — which was audible as constant crackle. The controller was removed; genuine overflow is already covered by the bounded 25 ms submit wait and the backlog counter.

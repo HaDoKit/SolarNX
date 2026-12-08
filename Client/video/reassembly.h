@@ -13,7 +13,9 @@
 // which the player found the steadier one there): N is given up as soon as N+1 shows up.
 // After a lost frame every following frame is dropped until a keyframe completes: the decoder
 // would only smear the damage across the picture until then (the "water on glass" artifact), so
-// the last good picture simply stays on screen instead.
+// the last good picture simply stays on screen instead. Not so with an intra-refresh stream
+// (VIDEO_WIRE_FLAG_INTRA_REFRESH): the damage heals within ~0.5s, so decoding goes on. Whenever it
+// does start waiting, the PC is told (ClientMessage_KeyframeRequest).
 
 typedef struct {
     const uint8_t *data; // Annex B, followed by AV_INPUT_BUFFER_PADDING_SIZE zero bytes; valid until the next push

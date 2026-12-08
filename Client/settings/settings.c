@@ -15,7 +15,8 @@
 static Mutex s_mutex;
 static bool s_swapAbxy = true; // the PC's default too
 static uint32_t s_layoutRevision = 0;
-static SettingsConnectionMode s_connectionMode = SettingsConnection_Wifi;
+static SettingsConnectionMode s_connectionMode = SettingsConnection_Auto;
+static SettingsConnectionMode s_startupMode = SettingsConnection_Auto; // set once by settingsInit
 static char s_pcAddress[SETTINGS_ADDRESS_MAX] = "";
 static uint8_t s_deviceId[16];
 static bool s_hasDeviceId = false;
@@ -25,10 +26,13 @@ static char s_hostId[SETTINGS_HOST_ID_SIZE + 1] = "";
 static char s_server[SETTINGS_ADDRESS_MAX] = "";
 static char s_serverKey[33] = "";
 static char s_pcId[SETTINGS_HOST_ID_SIZE + 1] = "";
+static char s_lanPcId[SETTINGS_HOST_ID_SIZE + 1] = "";
+static char s_lanPcName[SETTINGS_PC_NAME_SIZE + 1] = "";
 static SettingsLanguage s_language = SettingsLanguage_Auto;
 static SettingsRumble s_rumble = SettingsRumble_All;
 
 static const char *const kLanguageNames[] = {"auto", "ru", "en"};
+static const char *const kModeNames[] = {"wifi", "internet", "auto"}; // by SettingsConnectionMode
 
 static void toHex(char *out, const uint8_t *data, size_t size)
 {
@@ -63,7 +67,7 @@ static void save(void)
     }
     fprintf(f, "button_layout_swap=%d\nbutton_layout_revision=%u\n", s_swapAbxy ? 1 : 0, (unsigned)s_layoutRevision);
     fprintf(f, "connection_mode=%s\npc_address=%s\n",
-        s_connectionMode == SettingsConnection_Internet ? "internet" : "wifi", s_pcAddress);
+        kModeNames[s_connectionMode], s_pcAddress);
     char hex[65];
     if (s_hasDeviceId)
     {
@@ -76,6 +80,7 @@ static void save(void)
         fprintf(f, "pair_key=%s\nhost_id=%s\n", hex, s_hostId);
     }
     fprintf(f, "server=%s\nserver_key=%s\npc_id=%s\n", s_server, s_serverKey, s_pcId);
+    fprintf(f, "lan_pc_id=%s\nlan_pc_name=%s\n", s_lanPcId, s_lanPcName);
     fprintf(f, "language=%s\n", kLanguageNames[s_language]);
     fprintf(f, "rumble=%d\n", (int)s_rumble);
     fclose(f);
@@ -111,7 +116,8 @@ void settingsInit(void)
         else if (sscanf(line, "rumble=%u", &value) == 1)
             s_rumble = value <= SettingsRumble_LargeOnly ? (SettingsRumble)value : SettingsRumble_All;
         else if (readValue(line, "connection_mode", mode, sizeof(mode)))
-            s_connectionMode = strcmp(mode, "internet") == 0 ? SettingsConnection_Internet : SettingsConnection_Wifi;
+            s_connectionMode = strcmp(mode, "internet") == 0 ? SettingsConnection_Internet
+                             : strcmp(mode, "wifi") == 0 ? SettingsConnection_Wifi : SettingsConnection_Auto;
         else if (readValue(line, "pc_address", s_pcAddress, sizeof(s_pcAddress))) {}
         else if (readValue(line, "device_id", hex, sizeof(hex)))
             s_hasDeviceId = fromHex(s_deviceId, hex, sizeof(s_deviceId));
@@ -121,14 +127,17 @@ void settingsInit(void)
         else if (readValue(line, "server", s_server, sizeof(s_server))) {}
         else if (readValue(line, "server_key", s_serverKey, sizeof(s_serverKey))) {}
         else if (readValue(line, "pc_id", s_pcId, sizeof(s_pcId))) {}
+        else if (readValue(line, "lan_pc_id", s_lanPcId, sizeof(s_lanPcId))) {}
+        else if (readValue(line, "lan_pc_name", s_lanPcName, sizeof(s_lanPcName))) {}
         else if (readValue(line, "language", mode, sizeof(mode)))
             s_language = strcmp(mode, "ru") == 0 ? SettingsLanguage_Russian
                        : strcmp(mode, "en") == 0 ? SettingsLanguage_English : SettingsLanguage_Auto;
     }
     fclose(f);
+    s_startupMode = s_connectionMode;
     logWrite("settings", "button layout: %s (revision %u), connection: %s",
         s_swapAbxy ? "by label" : "by position", (unsigned)s_layoutRevision,
-        s_connectionMode == SettingsConnection_Internet ? "internet" : "wifi");
+        kModeNames[s_connectionMode]);
 }
 
 void settingsGetButtonLayout(bool *swapAbxy, uint32_t *revision)
@@ -167,6 +176,11 @@ SettingsConnectionMode settingsGetConnectionMode(void)
     SettingsConnectionMode mode = s_connectionMode;
     mutexUnlock(&s_mutex);
     return mode;
+}
+
+SettingsConnectionMode settingsGetStartupMode(void)
+{
+    return s_startupMode;
 }
 
 void settingsSetConnectionMode(SettingsConnectionMode mode)
@@ -273,6 +287,23 @@ void settingsSetPcId(const char *id)
     for (char *c = s_pcId; *c; c++)
         if (*c >= 'a' && *c <= 'z')
             *c = (char)(*c - 32);
+    save();
+    mutexUnlock(&s_mutex);
+}
+
+void settingsGetLanPc(char id[SETTINGS_HOST_ID_SIZE + 1], char name[SETTINGS_PC_NAME_SIZE + 1])
+{
+    mutexLock(&s_mutex);
+    snprintf(id, SETTINGS_HOST_ID_SIZE + 1, "%s", s_lanPcId);
+    snprintf(name, SETTINGS_PC_NAME_SIZE + 1, "%s", s_lanPcName);
+    mutexUnlock(&s_mutex);
+}
+
+void settingsSetLanPc(const char *id, const char *name)
+{
+    mutexLock(&s_mutex);
+    snprintf(s_lanPcId, sizeof(s_lanPcId), "%s", id);
+    snprintf(s_lanPcName, sizeof(s_lanPcName), "%s", name);
     save();
     mutexUnlock(&s_mutex);
 }
